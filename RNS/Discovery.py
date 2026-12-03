@@ -75,7 +75,8 @@ APP_NAME = "rnstransport"
 class InterfaceAnnouncer():
     JOB_INTERVAL = 60
     DEFAULT_STAMP_VALUE = 16
-    WORKBLOCK_EXPAND_ROUNDS = 20
+    WORKBLOCK_EXPAND_ROUNDS = 0
+    WORKBLOCK_EXPAND_ROUNDS_LEGACY = 20
 
     DISCOVERABLE_INTERFACE_TYPES = ["BackboneInterface", "TCPServerInterface", "TCPClientInterface",
                                     "RNodeInterface", "WeaveInterface", "I2PInterface", "KISSInterface"]
@@ -323,9 +324,19 @@ class InterfaceAnnounceHandler:
                         stamp     = app_data[-self.stamper.STAMP_SIZE:]
                         packed    = app_data[:-self.stamper.STAMP_SIZE]
                         infohash  = RNS.Identity.full_hash(packed)
-                        workblock = self.stamper.stamp_workblock(infohash, expand_rounds=InterfaceAnnouncer.WORKBLOCK_EXPAND_ROUNDS)
-                        value     = self.stamper.stamp_value(workblock, stamp)
-                        valid     = self.stamper.stamp_valid(stamp, self.required_value, workblock)
+
+                        # Transitory mechanism, check non-expanded workblock validity first.
+                        workblock_ne  = self.stamper.stamp_workblock(infohash, expand_rounds=InterfaceAnnouncer.WORKBLOCK_EXPAND_ROUNDS)
+                        valid_ne      = self.stamper.stamp_valid(stamp, self.required_value, workblock_ne)
+                        if valid_ne:
+                            value     = self.stamper.stamp_value(workblock_ne, stamp)
+                            valid     = valid_ne
+
+                        else:
+                            workblock = self.stamper.stamp_workblock(infohash, expand_rounds=InterfaceAnnouncer.WORKBLOCK_EXPAND_ROUNDS_LEGACY)
+                            value     = self.stamper.stamp_value(workblock, stamp)
+                            valid     = self.stamper.stamp_valid(stamp, self.required_value, workblock)
+
                         self.valid_cache[fullhash] = {"valid": valid, "value": value, "packed": packed, "stamp": stamp}
                         while len(self.valid_cache) > self.valid_cache_max: self.valid_cache.pop(next(iter(self.valid_cache)))
 
@@ -483,7 +494,7 @@ class InterfaceDiscovery():
     DISCOVERABLE_TYPES = ["BackboneInterface", "TCPServerInterface", "I2PInterface", "RNodeInterface", "WeaveInterface", "KISSInterface"]
 
     AUTOCONNECT_IMPLS  = ["RNS"]
-    AUTOCONNECT_MIN_V  = "1.5.7"
+    AUTOCONNECT_MIN_V  = "1.6.1"
 
     AC_TRANSPORT_MODE  = RNS.Interfaces.Interface.Interface.MODE_GATEWAY
     AC_GRAVITY         = 0
@@ -510,6 +521,7 @@ class InterfaceDiscovery():
         if not os.path.isdir(self.storagepath): os.makedirs(self.storagepath)
         
         if discover_interfaces:
+            RNS.Reticulum.get_instance().wants_destination_type("rnstransport.discovery.interface")
             self.handler = InterfaceAnnounceHandler(callback=self.interface_discovered, required_value=self.required_value)
             RNS.Transport.register_announce_handler(self.handler)
             threading.Thread(target=self.connect_discovered, daemon=True).start()

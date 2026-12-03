@@ -43,10 +43,14 @@ import multiprocessing
 from bisect import bisect_right
 
 WORKBLOCK_EXPAND_CHUNK      = 256
-WORKBLOCK_EXPAND_ROUNDS     = 3000
+WORKBLOCK_EXPAND_ROUNDS     = 0
+EXPAND_PROBE_COUNT          = 8
+RSTATE_MULTIPLIER           = 2
 STAMP_SIZE                  = 32
 PN_VALIDATION_POOL_MIN_SIZE = 256
 USE_WORKER_MANAGER          = False
+MAX_WORKERS                 = None
+NICENESS                    = 16
 POOLING_THRESHOLD_COST      = 14
 KEYSTAMP_POOLING_THRESHOLD  = 10
 STOP_CHECK_INTERVAL         = 64
@@ -85,16 +89,89 @@ def worker_context(ctx, stamp_cost, workblock, message_id):
         stop_event.clear()
 
 def stamp_workblock(material, expand_rounds=WORKBLOCK_EXPAND_ROUNDS, no_expand=False):
+    return _stamp_workblock(material, expand_rounds=expand_rounds, no_expand=no_expand)
+
+def _stamp_workblock(material, expand_rounds=WORKBLOCK_EXPAND_ROUNDS, no_expand=False):
     if no_expand or not expand_rounds: return material
     wb_st = time.time()
-    workblock = b""
+    workblock = bytearray()
     for n in range(expand_rounds):
         workblock += RNS.Cryptography.hkdf(length=WORKBLOCK_EXPAND_CHUNK, derive_from=material,
                                            salt=RNS.Identity.full_hash(material+msgpack.packb(n)),
                                            context=None)
     wb_time = time.time() - wb_st
 
-    return workblock
+    return bytes(workblock)
+
+def _stamp_workblock_future(material, expand_rounds=WORKBLOCK_EXPAND_ROUNDS, no_expand=False):
+    if no_expand or not expand_rounds: return material
+
+    # Method aliases
+    hkdf      = RNS.Cryptography.hkdf
+    full_hash = RNS.Identity.full_hash
+
+    # Generation parameters
+    probe_len = 64                     # SHA-256 block size
+    chunk_len = WORKBLOCK_EXPAND_CHUNK # Must be a multiple of probe_len
+    assert chunk_len % probe_len == 0
+
+    # State initialization
+    workblock = bytearray()
+    rstate    = hkdf(length=chunk_len*RSTATE_MULTIPLIER, derive_from=full_hash(material), salt=None, context=None)
+
+    # Expansion loop
+    for n in range(expand_rounds):
+        # Pack round number to bytes
+        pn = msgpack.packb(n)
+
+        #############################################################
+        # For every round (after we have enough existing material),
+        # we perform a pseudo-random extraction from the already
+        # expanded part of the workblock.
+        if len(workblock) < probe_len: pgmat = b""
+        else:
+            pgmat = bytearray()
+            for k in range(EXPAND_PROBE_COUNT):
+                # Pseudo-randomly determine an extraction index over the
+                # entire surface of the expanded workblock so far. Since
+                # each index is derived from the rolling chain state at
+                # its round, the material required at later rounds is
+                # unknowable while the workblock is being built, and no
+                # part of it can therefore be safely(*) discarded before
+                # the entire expansion is complete. Any dropped part would
+                # have to be regenerated whenever a subsequent extraction
+                # happens to require it, binding the extraction to memory.
+                pk = msgpack.packb(k)
+                index = (int.from_bytes(full_hash(rstate+pn+pk), byteorder="big") % (len(workblock)//probe_len)) * probe_len
+                # (*) Yes, in theory, you could keep a LRU cache of WB
+                # chunks and rstate entries. For the configuration used
+                # here, you can save ~12% memory before the required
+                # compute cost for those savings explode into absurdity.
+                # The set of parameters used here were chosen to minimize
+                # verifier cost while ensuring a very steep (practically
+                # infeasible) compute saturation point at around 15%.
+
+                # Extract probe_len bytes at the determined index as the
+                # previously generated material component for the genera-
+                # tion of the next chunk.
+                pgmat.extend(workblock[index:index+probe_len])
+
+            pgmat = bytes(pgmat)
+
+        # Compute the salt for this round as the SHA-256 hash of the
+        # concatenation of the rolling state value, the extracted
+        # previously generated material and the round number.
+        salt  = full_hash(rstate+pgmat+pn)
+
+        # Derive the current workblock chunk from the rolling state
+        # value and the previously generated material component,
+        # using the salt we just computed.
+        chunk = hkdf(length=chunk_len, derive_from=rstate+pgmat, salt=salt, context=None)
+
+        workblock.extend(chunk)
+        rstate = hkdf(length=chunk_len*RSTATE_MULTIPLIER, derive_from=rstate+chunk, salt=None, context=None)
+
+    return bytes(workblock)
 
 def stamp_value_legacy(workblock, stamp):
     if not workblock: workblock = b""
@@ -312,7 +389,7 @@ def generate_stamp(message_id, stamp_cost, expand_rounds=WORKBLOCK_EXPAND_ROUNDS
 # - stamp_value(material, public_key_bytes)
 #
 # WARNING: Never attempt to use this for Ed25519 *signature* key
-# creation, is NOT a valid approach. The keypairs emitted by
+# creation, it is NOT a valid approach. The keypairs emitted by
 # this function must ONLY be used as X25519 keys.
 def generate_stamped_key(material, stamp_cost):
     if material == None: material = b""
@@ -344,6 +421,11 @@ def generate_stamped_key(material, stamp_cost):
     else: RNS.log(f"Stamp generation aborted or failed after {RNS.prettytime(duration)}, {rounds} rounds", RNS.LOG_DEBUG) if RNS.sl(RNS.LOG_DEBUG) else None
 
     return keypair, value
+
+def cancel_all_work():
+    RNS.log(f"Stopping all stamp workers", RNS.LOG_DEBUG)
+    active_ids = list(active_jobs.keys())
+    for active_id in active_ids: cancel_work(active_id)
 
 def cancel_work(message_id):
     if RNS.vendor.platformutils.is_windows() or RNS.vendor.platformutils.is_darwin():
@@ -406,8 +488,8 @@ def job_simple(stamp_cost, workblock, message_id, size, mode=MODE_STAMP):
         speed = r / max(time.time()-st, 1E-6)
         RNS.log(f"Stamp generation running. {r} rounds completed so far, {RNS.prettysize(speed, suffix='')} rounds per second", RNS.LOG_DEBUG) if RNS.sl(RNS.LOG_DEBUG) else None
 
-    if mode == MODE_STAMP:    result, rounds, _ = _loop_hash(workblock, target, size, stop_check, progress)
-    else:                     result, rounds, _ = _loop_key(workblock, target, stop_check)
+    if mode == MODE_STAMP: result, rounds, _ = _loop_hash(workblock, target, size, stop_check, progress)
+    else:                  result, rounds, _ = _loop_key(workblock, target, stop_check)
 
     cancelled = (active_jobs[message_id] == True)
     active_jobs.pop(message_id)
@@ -417,6 +499,7 @@ def job_linux_managed(stamp_cost, workblock, message_id, size, mode=MODE_STAMP):
     ctx = multiprocessing.get_context("fork")
     cores = multiprocessing.cpu_count()
     jobs = cores if cores <= 12 else int(cores/2)
+    if MAX_WORKERS and jobs > MAX_WORKERS: jobs = MAX_WORKERS
     
     allow_kill = True
     stamp = None
@@ -426,6 +509,9 @@ def job_linux_managed(stamp_cost, workblock, message_id, size, mode=MODE_STAMP):
         RNS.log(f"Starting {jobs} stamp generation workers", RNS.LOG_DEBUG)
         
         def job(stop_event, sc, wb, pn, mode):
+            try: os.nice(NICENESS)
+            except: pass
+
             target = target_from_fp(sc)
 
             if mode == MODE_STAMP: result, rounds, _ = _loop_hash(wb, target, size, stop_event.is_set)
@@ -497,8 +583,12 @@ def job_linux(stamp_cost, workblock, message_id, size, mode=MODE_STAMP):
     stop_event   = multiprocessing.Event()
     result_queue = multiprocessing.Queue(1)
     rounds_queue = multiprocessing.Queue()
+    if MAX_WORKERS and jobs > MAX_WORKERS: jobs = MAX_WORKERS
 
     def job(stop_event, pn, sc, wb, mode):
+        try: os.nice(NICENESS)
+        except: pass
+
         target = target_from_fp(sc)
 
         if mode == MODE_STAMP: result, rounds, _ = _loop_hash(wb, target, size, stop_event.is_set)
@@ -673,6 +763,8 @@ def job_android_persistent(stamp_cost, workblock, message_id, size, mode=MODE_ST
     wm = ctx.Manager()
     try: jobs = len(os.sched_getaffinity(0))
     except Exception: jobs = multiprocessing.cpu_count()
+
+    if MAX_WORKERS and jobs > MAX_WORKERS: jobs = MAX_WORKERS
 
     no_pool = False
     if len(workblock) <= WORKBLOCK_EXPAND_CHUNK*ANDROID_NO_POOL_WB_EXPAND_MAX:
@@ -937,3 +1029,65 @@ POOLING_THRESHOLD_COST_FP             = POOLING_THRESHOLD_COST*COST_FP
 KEYSTAMP_POOLING_THRESHOLD_FP         = KEYSTAMP_POOLING_THRESHOLD*COST_FP
 ANDROID_POOLING_THRESHOLD_COST_FP     = ANDROID_POOLING_THRESHOLD_COST*COST_FP
 ANDROID_KEYSTAMP_POOLING_THRESHOLD_FP = ANDROID_KEYSTAMP_POOLING_THRESHOLD*COST_FP
+
+#########################
+# Multiprocessing Patch #
+#########################
+
+# CPython has a bug in multiprocessing's bootstrap code,
+# where the initial stdin close() will deadlock if any
+# part of the forking process is already holding the
+# buffered I/O lock for the stdin fd. Since the locking
+# state is inherited by the child process, this lock can
+# never be released, and all children deadlock immediately
+# before any application code is reached.
+#
+# This code run-time patches multiprocessing to detach
+# stdin via a lock-free fd duplication instead, and parks
+# the hazardous file descriptor to avoid potential later,
+# GC-initiated deadlocking.
+#
+# All downstream forks from this process are affected by
+# this, yes, and it might seem a tad aggressive, but I'd
+# argue that this is what CPython should have done in the
+# first place, and that it is strictly a better approach.
+
+_stale_stdin = None
+
+def _patched_close_stdin():
+    if sys.stdin is None: return
+    try:
+        fd = os.open(os.devnull, os.O_RDONLY)
+        try: os.dup2(fd, 0)
+        finally: os.close(fd)
+    except OSError: pass
+
+    # We ensure a global anchor to the old
+    # stdin, so GC cannot inadvertly hit a
+    # deadlocking close() via __del__
+    global _stale_stdin
+    _stale_stdin = sys.stdin
+
+    try: sys.stdin = open(0, encoding="utf-8", closefd=False)
+    except Exception: sys.stdin = None
+
+_patched_close_stdin._rns_safe = True
+
+def _patch_mp_stdin():
+    try:
+        import multiprocessing.util as mputil
+    except ImportError: return
+    current = getattr(mputil, "_close_stdin", None)
+
+    # If future CPython removes _close_stdin,
+    # we'll abort the patch here.
+    if current is None: return
+
+    # Only patch if we haven't already done so,
+    # or, in a potential future fixed CPython,
+    # detected that the method is now safe.
+    if getattr(current, "_rns_safe", False): return
+    mputil._close_stdin = _patched_close_stdin
+
+# Only attempt patching on POSIX
+if not RNS.vendor.platformutils.is_windows(): _patch_mp_stdin()

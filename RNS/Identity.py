@@ -266,11 +266,19 @@ class Identity:
                         count += 1
 
                 store.close()
-                RNS.log(f"Loaded {count} known destinations from shared instance database", RNS.LOG_VERBOSE)
+                RNS.log(f"Loaded {count} known destinations from shared instance", RNS.LOG_VERBOSE)
 
             except Exception as e:
-                with Identity.known_destinations_lock: Identity.known_destinations = {}
-                RNS.log("Could not load known destinations from shared instance database, continuing with an empty table. The contained exception was: "+str(e), RNS.LOG_ERROR)
+                try:
+                    RNS.log(f"Could not load known destinations from shared instance database: {e}", RNS.LOG_DEBUG)
+                    RNS.log(f"Potentially running in split mode, attempting to load known destinations over RPC...", RNS.LOG_DEBUG)
+                    known_destinations = RNS.Reticulum.get_instance().get_known_destinations() or {}
+                    with Identity.known_destinations_lock: Identity.known_destinations = known_destinations
+                    RNS.log(f"Loaded {len(Identity.known_destinations)} known destinations from shared instance", RNS.LOG_VERBOSE)
+
+                except Exception as e:
+                    with Identity.known_destinations_lock: Identity.known_destinations = {}
+                    RNS.log(f"Could not load known destinations from shared instance: {e}", RNS.LOG_ERROR)
 
             return
 
@@ -680,7 +688,7 @@ class Identity:
         Identity.announce_invalid_cache = {}
 
     __valid_cache_count = 0
-    __valid_cache_max   = 128
+    __valid_cache_max   = 384
     @staticmethod
     def __cache_valid_announce(result):
         Identity.__valid_cache_count += 1
@@ -699,7 +707,7 @@ class Identity:
         return True
 
     __invalid_cache_count = 0
-    __invalid_cache_max   = 128
+    __invalid_cache_max   = 384
     @staticmethod
     def __cache_invalid_announce(packet, signal=None, stamp_value=None):
         Identity.__invalid_cache_count += 1
@@ -725,20 +733,20 @@ class Identity:
 
             if r["ratchet"]: Identity._remember_ratchet(r["destination_hash"], r["ratchet"])
 
-        valid_announce_loglevel = RNS.LOG_EXTREME # TODO: Reset to LOG_EXTREME
-        if RNS.sl(valid_announce_loglevel):
-            if r["rssi"] != None or r["snr"] != None:
-                signal_str = " ["
-                if r["rssi"] != None:
-                    signal_str += "RSSI "+str(r["rssi"])+"dBm"
-                    if r["snr"] != None: signal_str += ", "
-                if r["snr"] != None: signal_str += "SNR "+str(r["snr"])+"dB"
-                signal_str += "]"
-            else: signal_str = ""
+            valid_announce_loglevel = RNS.LOG_EXTREME
+            if RNS.sl(valid_announce_loglevel):
+                if r["rssi"] != None or r["snr"] != None:
+                    signal_str = " ["
+                    if r["rssi"] != None:
+                        signal_str += "RSSI "+str(r["rssi"])+"dBm"
+                        if r["snr"] != None: signal_str += ", "
+                    if r["snr"] != None: signal_str += "SNR "+str(r["snr"])+"dB"
+                    signal_str += "]"
+                else: signal_str = ""
 
-            via_str = f" via {RNS.prettyhexrep(r['transport_id'])}" if r["transport_id"] else ""
-            val_str = f" (v:{RNS.prettycost(r['stamp_value'])})"
-            RNS.log(f"Valid announce for {RNS.prettyhexrep(r['destination_hash'])}{val_str} {r['hops']} hops away, received{via_str} on {r['receiving_interface']}{signal_str}", valid_announce_loglevel)
+                via_str = f" via {RNS.prettyhexrep(r['transport_id'])}" if r["transport_id"] else ""
+                val_str = f" (v:{RNS.prettycost(r['stamp_value'])})"
+                RNS.log(f"Valid announce for {RNS.prettyhexrep(r['destination_hash'])}{val_str} {r['hops']} hops away, received{via_str} on {r['receiving_interface']}{signal_str}", valid_announce_loglevel)
 
         return True
 
@@ -943,7 +951,7 @@ class Identity:
 
     @staticmethod
     def persist_data(background=False):
-        if not RNS.Transport.owner.is_connected_to_shared_instance:
+        if hasattr(RNS.Transport, "owner") and not RNS.Transport.owner.is_connected_to_shared_instance:
             if Identity.known_destinations_store != None: Identity.flush_known_destinations()
             else: Identity.save_known_destinations_legacy(background=background)
 

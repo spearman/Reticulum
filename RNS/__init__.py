@@ -87,7 +87,7 @@ instance_random.seed(os.urandom(10))
 
 _always_override_destination = False
 
-logging_lock = threading.Lock()
+logging_lock = threading.RLock()
 
 def loglevelname(level):
     if (level == LOG_CRITICAL): return "[Critical]"
@@ -179,6 +179,14 @@ def prettyhexrep(data):
     delimiter = ""
     hexrep = "<"+delimiter.join("{:02x}".format(c) for c in data)+">"
     return hexrep
+
+__namehash_resolver = None
+def prettynamehash(name_hash):
+    global __namehash_resolver
+    if not __namehash_resolver:
+        import RNS.Transport
+        __namehash_resolver = RNS.Transport.destination_type_name
+    return f"<{__namehash_resolver(name_hash)}>"
 
 def prettycost(value):
     if value == None: return "n"

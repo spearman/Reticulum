@@ -45,7 +45,7 @@ from threading import Lock, Condition
 from .vendor import umsgpack as umsgpack
 from RNS.Interfaces.BackboneInterface import BackboneInterface
 from RNS.Storage import AnnounceRateTable, PacketHashlist, AnnounceCache
-from RNS.Stamps import generate_stamp, stamp_workblock, stamp_valid, stamp_value, cancel_work
+from RNS.Stamps import generate_stamp, stamp_workblock, stamp_valid, stamp_value, quantize_cost, cancel_work
 
 class InboundQueues:
     __slots__ = ("_cond", "_queues", "_sizes", "_dropped", "_hw_mark")
@@ -189,12 +189,12 @@ class Transport:
     INBOUND_IL_QUEUE_LENGTH     = 8
 
     STAMPS_ENABLED              = True         # Whether to check for and validate stamps on announces and path requests
-    STAMPS_ENFORCED             = False        # Whether to enforce stamp requirements
-    LR_STAMPS_ENFORCED          = False        # Whether to enforce link request stamp requirements
-    STAMP_DESTINATIONS          = False        # Whether to stamp destination announces emitted from this instance
-    STAMP_PRS                   = False        # Whether to stamp path requests emitted from this instance
+    STAMPS_ENFORCED             = True         # Whether to enforce stamp requirements
+    LR_STAMPS_ENFORCED          = True         # Whether to enforce link request stamp requirements
+    STAMP_DESTINATIONS          = True         # Whether to stamp destination announces emitted from this instance
+    STAMP_PRS                   = True         # Whether to stamp path requests emitted from this instance
     STAMP_LRS                   = True         # Whether to stamp link requests emitted from this instance
-    ALWAYS_STAMP_LRS            = False        # Whether to stamp link requests even when no link cost is announced
+    ALWAYS_STAMP_LRS            = True         # Whether to stamp link requests even when no link cost is announced
     STAMP_COST_CAP              = 100          # Global hard cap on stamp cost to ensure search-space viability at 14-byte stamp sizes
     LINK_COST_CAP               = 40           # Global hard cap on link request cost, separate from detached stamps
     DESTINATION_COST            = 23.5         # Default required announce cost if no specifics configured or determined
@@ -223,16 +223,19 @@ class Transport:
 
     LINK_TIMEOUT                = RNS.Link.STALE_TIME * 1.25
     ALLOW_LINK_PATH_REBALANCE   = True
-    REVERSE_TIMEOUT             = 8*60         # Reverse table entries are removed after 8 minutes
+    REVERSE_TIMEOUT             = 3*60         # Reverse table entries are removed after 3 minutes
     PATH_TIMEOUT                = 60*60*24*7   # Path table entry retainment after last cryptographically verifiable liveness event
     UNUSED_PATH_LINGER          = 60*60*1.75   # Linger time for never used paths
     UNUSED_PATH_LINGER_LEAF     = 60*12        # Linger time for never used paths on non-transport instances
     UNUSED_DESTINATION_LINGER   = 60*6         # Linger time for pathless and never used destinations
-    PATH_POOL_UNUSED_TARGET     = 2048         # Max unused path table pool target, unused destinations are culled to reach it
+    PATH_POOL_UNUSED_MAX        = 1536         # Max unused path table pool target, unused destinations are culled to reach it
+    PATH_POOL_UNUSED_MIN        = 512          # Min unused path table pool target
+    PATH_POOL_USED_TARGET       = 2048         # Unused path pool will start decreasing once this used target is reached
     PATH_SLOW_BITRATE           = 25000        # Bitrate threshold for interfaces to be considered slow
     PATH_SLOW_LINGER_FACTOR     = 10           # Linger time multiplier for never used paths on slow interfaces
     TUNNEL_TIMEOUT              = 60*60*8      # Tunnel table entries are removed if unused for eight hours
     TUNNEL_PATH_TIMEOUT         = 60*60*8      # Tunnel path table entries are removed if unused for eight hours
+    TUNNEL_RECONNECT_WINDOW     = 60*10        # Tunnel table entries await interface reappearance for 10 minutes
     RATE_TABLE_RETAIN           = 60*60        # Default announce rate table retainment, increased dynamically
     MAX_RECEIPTS                = 1024         # Maximum number of receipts to keep track of
     MAX_RATE_TIMESTAMPS         = 16           # Maximum number of announce timestamps to keep per destination
@@ -269,6 +272,7 @@ class Transport:
     allowed_destination_types   = {}           # A table for keeping track of allowed destination types
     client_destination_types    = {}           # A table for keeping track of destination types needed by applications
     destination_type_map        = {}           # Lookup table for destination type names
+    flagged_type_map            = {}           # Lookup table for flagged destination type names
     required_destinations_only  = False
     announce_rate_table         = AnnounceRateTable(max_timestamps=MAX_RATE_TIMESTAMPS)
     
@@ -376,6 +380,11 @@ class Transport:
 
     traffic_rxb                 = 0
     traffic_txb                 = 0
+    link_rxb                    = 0
+    link_txb                    = 0
+    filtered_rxb                = 0
+    filtered_txb                = 0
+    filtered_arxc               = 0
     announce_rxc                = 0
     announce_txc                = 0
     announce_rxb                = 0
@@ -386,6 +395,10 @@ class Transport:
     pr_txb                      = 0
     speed_rx                    = 0
     speed_tx                    = 0
+    link_speed_rx               = 0
+    link_speed_tx               = 0
+    filtered_speed_rx           = 0
+    filtered_speed_tx           = 0
     announce_speed_rx           = 0
     announce_speed_tx           = 0
     announce_freq_rx            = 0
@@ -414,18 +427,7 @@ class Transport:
     def internal_identity(): return Transport._identity
 
     @staticmethod
-    def start(reticulum_instance):
-        Transport.owner = reticulum_instance
-
-        Transport.INBOUND_DA_QUEUE_LENGTH = RNS.Reticulum.default_data_queue_length()     or Transport.INBOUND_DA_QUEUE_LENGTH
-        Transport.INBOUND_AN_QUEUE_LENGTH = RNS.Reticulum.default_announce_queue_length() or Transport.INBOUND_AN_QUEUE_LENGTH
-        Transport.INBOUND_PR_QUEUE_LENGTH = RNS.Reticulum.default_pr_queue_length()       or Transport.INBOUND_PR_QUEUE_LENGTH
-        Transport.INBOUND_IL_QUEUE_LENGTH = RNS.Reticulum.default_il_queue_length()       or Transport.INBOUND_IL_QUEUE_LENGTH
-        Transport.inbound_queues = InboundQueues((Transport.INBOUND_DA_QUEUE_LENGTH,
-                                                  Transport.INBOUND_AN_QUEUE_LENGTH,
-                                                  Transport.INBOUND_PR_QUEUE_LENGTH,
-                                                  Transport.INBOUND_IL_QUEUE_LENGTH))
-
+    def ensure_identity():
         if Transport.identity == None:
             transport_identity_path = RNS.Reticulum.storagepath+"/transport_identity"
             if os.path.isfile(transport_identity_path):
@@ -441,12 +443,27 @@ class Transport:
             Transport._identity = Transport.identity
             if not RNS.Reticulum.transport_enabled() and not RNS.Reticulum.static_transport_identity():
                 Transport._identity = Transport.identity
-                Transport.identity   = RNS.Identity()
+                Transport.identity  = RNS.Identity()
                 RNS.log(f"Initialized ephemeral transport identity {RNS.prettyhexrep(Transport.identity.hash)}", RNS.LOG_VERBOSE) if RNS.sl(RNS.LOG_VERBOSE) else None
 
             if RNS.Reticulum.local_hops_delta(): Transport.local_hops_delta = (ord(os.urandom(1))%6)+2
 
         if Transport.application_identity == None: Transport.application_identity = RNS.Identity()
+
+    @staticmethod
+    def start(reticulum_instance):
+        Transport.owner = reticulum_instance
+
+        Transport.INBOUND_DA_QUEUE_LENGTH = RNS.Reticulum.default_data_queue_length()     or Transport.INBOUND_DA_QUEUE_LENGTH
+        Transport.INBOUND_AN_QUEUE_LENGTH = RNS.Reticulum.default_announce_queue_length() or Transport.INBOUND_AN_QUEUE_LENGTH
+        Transport.INBOUND_PR_QUEUE_LENGTH = RNS.Reticulum.default_pr_queue_length()       or Transport.INBOUND_PR_QUEUE_LENGTH
+        Transport.INBOUND_IL_QUEUE_LENGTH = RNS.Reticulum.default_il_queue_length()       or Transport.INBOUND_IL_QUEUE_LENGTH
+        Transport.inbound_queues = InboundQueues((Transport.INBOUND_DA_QUEUE_LENGTH,
+                                                  Transport.INBOUND_AN_QUEUE_LENGTH,
+                                                  Transport.INBOUND_PR_QUEUE_LENGTH,
+                                                  Transport.INBOUND_IL_QUEUE_LENGTH))
+
+        Transport.ensure_identity()
 
         if not RNS.Reticulum.transport_enabled() or Transport.owner.is_connected_to_shared_instance:
             Transport.unused_path_linger = Transport.UNUSED_PATH_LINGER_LEAF
@@ -454,8 +471,13 @@ class Transport:
             Transport.unused_path_linger = Transport.UNUSED_PATH_LINGER
         RNS.log(f"Unused path linger time is {RNS.prettytime(Transport.unused_path_linger)}", RNS.LOG_DEBUG)
 
-        packet_hashlist_path = RNS.Reticulum.storagepath+"/packet_hashlist.raw"
+        packet_hashlist_path     = RNS.Reticulum.storagepath+"/packet_hashlist.raw"
+        announce_rate_table_path = RNS.Reticulum.storagepath+"/announce_rate_table"
         if RNS.Reticulum.transport_enabled() and not Transport.owner.is_connected_to_shared_instance:
+            if os.path.isfile(announce_rate_table_path):
+                if Transport.announce_rate_table.load(announce_rate_table_path): RNS.log(f"Loaded announce rate table from storage", RNS.LOG_DEBUG) if RNS.LOG_DEBUG else None
+                else: RNS.log(f"Could not load announce rate table from storage, initialized empty", RNS.LOG_WARNING)
+
             if os.path.isfile(packet_hashlist_path):
                 try:
                     with open(packet_hashlist_path, "rb") as file:
@@ -542,6 +564,7 @@ class Transport:
                     serialised_destinations = umsgpack.unpackb(file.read())
                     file.close()
 
+                    filtered = 0
                     now = time.time()
                     for serialised_entry in serialised_destinations:
                         destination_hash = serialised_entry[0]
@@ -559,7 +582,7 @@ class Transport:
 
                             if len(Transport.blackholed_identities) > 0:
                                 path_identity = RNS.Identity.recall(destination_hash, _no_use=True)
-                                if path_identity in Transport.blackholed_identities: blackholed = True
+                                if path_identity and path_identity.hash in Transport.blackholed_identities: blackholed = True
                                 del path_identity
 
                             if announce_packet != None and receiving_interface != None and blackholed == False:
@@ -569,6 +592,11 @@ class Transport:
                                 # over an interface. It is cached with it's non-
                                 # increased hop-count.
                                 announce_packet.hops += 1
+                                name_hash = announce_packet.data[RNS.Identity.KEYSIZE//8:RNS.Identity.KEYSIZE//8+RNS.Identity.NAME_HASH_LENGTH//8]
+                                if name_hash in Transport.blocked_destination_types or Transport.required_destinations_only and name_hash not in Transport.allowed_destination_types:
+                                    filtered += 1
+                                    continue
+
                                 with Transport.path_table_lock:
                                     Transport.path_table[destination_hash] = [timestamp, received_from, hops, expires,
                                                                               random_blobs, receiving_interface,
@@ -584,11 +612,11 @@ class Transport:
                     if len(Transport.path_table) == 1: specifier = "entry"
                     else:                              specifier = "entries"
 
-                    RNS.log("Loaded "+str(len(Transport.path_table))+" path table "+specifier+" from storage", RNS.LOG_VERBOSE) if RNS.sl(RNS.LOG_VERBOSE) else None
+                    RNS.log(f"Loaded {len(Transport.path_table)} path table {specifier} from storage{', '+str(filtered)+' filtered' if filtered else ''}", RNS.LOG_VERBOSE) if RNS.sl(RNS.LOG_VERBOSE) else None
                     garbage_collect()
 
                 except Exception as e:
-                    RNS.log("Could not load destination table from storage, the contained exception was: "+str(e), RNS.LOG_ERROR)
+                    RNS.log(f"Could not load path table from storage, the contained exception was: {e}", RNS.LOG_ERROR)
                     garbage_collect()
 
             if os.path.isfile(tunnel_table_path) and not Transport.owner.is_connected_to_shared_instance:
@@ -604,6 +632,9 @@ class Transport:
                         interface_hash = serialised_tunnel[IDX_TT_IF]
                         serialised_paths = serialised_tunnel[IDX_TT_PATHS]
                         expires = serialised_tunnel[IDX_TT_EXPIRES]
+
+                        if expires > now+Transport.TUNNEL_RECONNECT_WINDOW:
+                            expires = now+Transport.TUNNEL_RECONNECT_WINDOW
 
                         tunnel_paths = {}
                         for serialised_entry in serialised_paths:
@@ -668,6 +699,10 @@ class Transport:
         Transport.ready = True
 
         # Synthesize tunnels for any interfaces wanting it
+        # TODO: This is, in practice deprecated, since
+        # interfaces requiring tunnels are now early-
+        # init synthesizing on connect. Clean up at
+        # opportune moment.
         for interface in Transport.interfaces:
             interface.tunnel_id = None
             if hasattr(interface, "wants_tunnel") and interface.wants_tunnel:
@@ -729,7 +764,8 @@ class Transport:
 
     @staticmethod
     def count_traffic_loop():
-        rxp = 0; txp = 0; cts = None
+        rxp  = 0; txp  = 0; cts = None
+        lrxb = 0; ltxb = 0;
 
         while True:
             time.sleep(1)
@@ -737,17 +773,19 @@ class Transport:
                 rxb  = 0; txb  = 0; rxs  = 0; txs  = 0;
                 arxb = 0; atxb = 0; arxs = 0; atxs = 0;
                 prxb = 0; ptxb = 0; prxs = 0; ptxs = 0;
+                frxb = 0; ftxb = 0; frxs = 0; ftxs = 0;
                 iafreq = 0; oafreq = 0; ipfreq = 0; opfreq = 0
 
-                for interface in Transport.interfaces:
-                    if not hasattr(interface, "parent_interface") or interface.parent_interface == None:
-                        if hasattr(interface, "is_local_shared_instance"): continue
+                for interface in Transport.interfaces.copy():
+                    if interface.parent_interface == None:
+                        if interface.is_local_shared_instance: continue
                         if hasattr(interface, "transport_traffic_counter"):
-                            now = time.time()
+                            now = time.monotonic()
 
                             irxb  = interface.rxb;  itxb  = interface.txb
                             iarxb = interface.arxb; iatxb = interface.atxb
                             iprxb = interface.prxb; iptxb = interface.ptxb
+                            ifrxb = interface.frxb; iftxb = interface.ftxb
 
                             tc = interface.transport_traffic_counter
                             ts_diff = now  - tc["ts"]
@@ -755,6 +793,7 @@ class Transport:
                             rx_diff  = irxb - tc["rxb"];   tx_diff  = itxb - tc["txb"]
                             arx_diff = iarxb - tc["arxb"]; atx_diff = iatxb - tc["atxb"]
                             prx_diff = iprxb - tc["prxb"]; ptx_diff = iptxb - tc["ptxb"]
+                            frx_diff = ifrxb - tc["frxb"]; ftx_diff = iftxb - tc["ftxb"]
 
                             rxb    += rx_diff;  crxs  = (rx_diff*8)/ts_diff
                             txb    += tx_diff;  ctxs  = (tx_diff*8)/ts_diff
@@ -762,6 +801,8 @@ class Transport:
                             atxb   += atx_diff; catxs = (atx_diff*8)/ts_diff
                             prxb   += prx_diff; cprxs = (prx_diff*8)/ts_diff
                             ptxb   += ptx_diff; cptxs = (ptx_diff*8)/ts_diff
+                            frxb   += frx_diff; cfrxs = (frx_diff*8)/ts_diff
+                            ftxb   += ftx_diff; cftxs = (ftx_diff*8)/ts_diff
 
                             iafreq += interface.incoming_announce_frequency()
                             oafreq += interface.outgoing_announce_frequency()
@@ -774,25 +815,34 @@ class Transport:
                             interface.current_atx_speed = catxs; atxs += catxs
                             interface.current_prx_speed = cprxs; prxs += cprxs
                             interface.current_ptx_speed = cptxs; ptxs += cptxs
+                            interface.current_frx_speed = cfrxs; frxs += cfrxs
+                            interface.current_ftx_speed = cftxs; ftxs += cftxs
                             
                             tc["ts"]   = now
                             tc["rxb"]  = irxb;  tc["txb"]  = itxb
                             tc["arxb"] = iarxb; tc["atxb"] = iatxb
                             tc["prxb"] = iprxb; tc["ptxb"] = iptxb
+                            tc["frxb"] = ifrxb; tc["ftxb"] = iftxb
 
                         else:
-                            interface.transport_traffic_counter = { "ts": time.time(), "rxb": interface.rxb, "txb": interface.txb,
+                            interface.transport_traffic_counter = { "ts": time.monotonic(), "rxb": interface.rxb, "txb": interface.txb,
                                                                     "arxb": interface.arxb, "atxb": interface.atxb,
-                                                                    "prxb": interface.prxb, "ptxb": interface.ptxb }
-                if not Transport.start_time: rpps = 0; tpps = 0
+                                                                    "prxb": interface.prxb, "ptxb": interface.ptxb,
+                                                                    "frxb": interface.frxb, "ftxb": interface.ftxb }
+
+                if not Transport.start_time: rpps = 0; tpps = 0; lrxs = 0; ltxs = 0
                 else:
                     if not cts: ts = Transport.start_time
                     else:       ts = cts
-                    cts  = time.time(); td = cts - ts
+                    cts  = time.monotonic(); td = cts - ts
                     rpps = (Transport.rx_packets - rxp) / td
                     tpps = (Transport.tx_packets - txp) / td
                     rxp  = Transport.rx_packets
                     txp  = Transport.tx_packets
+                    lrxs = (Transport.link_rxb  - lrxb)*8 / td
+                    ltxs = (Transport.link_txb  - ltxb)*8 / td
+                    lrxb = Transport.link_rxb
+                    ltxb = Transport.link_txb
 
                 Transport.rx_pps             = int(round(rpps))
                 Transport.tx_pps             = int(round(tpps))
@@ -800,6 +850,12 @@ class Transport:
                 Transport.traffic_txb       += txb
                 Transport.speed_rx           = rxs
                 Transport.speed_tx           = txs
+                Transport.link_speed_rx      = lrxs
+                Transport.link_speed_tx      = ltxs
+                Transport.filtered_rxb      += frxb
+                Transport.filtered_txb      += ftxb
+                Transport.filtered_speed_rx  = frxs
+                Transport.filtered_speed_tx  = ftxs
                 Transport.announce_rxb      += arxb
                 Transport.announce_txb      += atxb
                 Transport.announce_speed_rx  = arxs
@@ -843,7 +899,9 @@ class Transport:
                                 # If we are not a Transport Instance, finding a pending link
                                 # that was never activated will trigger an expiry of the path
                                 # to the destination, and an attempt to rediscover the path.
-                                if not RNS.Reticulum.transport_enabled():
+                                path_entry = Transport.path_table.get(link.destination.hash, None)
+                                local_destination = path_entry and path_entry[IDX_PT_HOPS] == 0
+                                if not local_destination and not RNS.Reticulum.transport_enabled():
                                     Transport.expire_path(link.destination.hash)
 
                                     # If we are connected to a shared instance, it will take
@@ -924,6 +982,7 @@ class Transport:
                                     packet = announce_entry[IDX_AT_PACKET]
                                     block_rebroadcasts = announce_entry[IDX_AT_BLCK_RBRD]
                                     attached_interface = announce_entry[IDX_AT_ATTCHD_IF]
+                                    blocked_interfaces = announce_entry[IDX_AT_DEDUP_IFS]
                                     announce_context = RNS.Packet.NONE
                                     if block_rebroadcasts: announce_context = RNS.Packet.PATH_RESPONSE
                                     announce_data = packet.data
@@ -945,6 +1004,7 @@ class Transport:
                                                                 transport_type = Transport.TRANSPORT,
                                                                 transport_id = Transport.identity.hash,
                                                                 attached_interface = attached_interface,
+                                                                blocked_interfaces = blocked_interfaces or None,
                                                                 context_flag = packet.context_flag)
 
                                         new_packet.hops = announce_entry[4]
@@ -1064,8 +1124,9 @@ class Transport:
                                     # attempt to rediscover a path to the destination, if this
                                     # has not already happened recently.
                                     elif not path_request_throttle and lr_taken_hops == 0:
-                                        RNS.log("Trying to rediscover path for "+RNS.prettyhexrep(link_entry[IDX_LT_DSTHASH])+" since an attempted local client link was never established", RNS.LOG_PATHING) if RNS.sl(RNS.LOG_PATHING) else None
-                                        path_request_conditions = True
+                                        if not Transport.hops_to(link_entry[IDX_LT_DSTHASH]) == 0:
+                                            RNS.log("Trying to rediscover path for "+RNS.prettyhexrep(link_entry[IDX_LT_DSTHASH])+" since an attempted local client link was never established", RNS.LOG_PATHING) if RNS.sl(RNS.LOG_PATHING) else None
+                                            path_request_conditions = True
 
                                     # If the link destination was previously only 1 hop
                                     # away, this likely means that it was local to one
@@ -1120,6 +1181,8 @@ class Transport:
                         now = time.time()
                         check_unused = now > Transport.pool_size_last_checked+Transport.pool_size_check_interval
                         unused_paths = []
+                        used_count   = 0
+                        unused_count = 0
 
                         for destination_hash in Transport.path_table:
                             path_entry         = Transport.path_table[destination_hash]
@@ -1127,14 +1190,18 @@ class Transport:
                             path_timestamp     = path_entry[IDX_PT_TIMESTAMP]
                             path_expiry        = path_entry[IDX_PT_EXPIRES]
                             path_used          = path_entry[IDX_PT_USED]
+                            path_hops          = path_entry[IDX_PT_HOPS]
 
                             interface_bitrate  = getattr(attached_interface, "bitrate", None)
                             slow_interface     = interface_bitrate != None and 0 < interface_bitrate < Transport.PATH_SLOW_BITRATE
 
+                            if path_used: used_count   += 1
+                            else:         unused_count += 1
+
                             if check_unused and not path_used:
                                 unused_paths.append(((1 if slow_interface else 0), path_expiry, destination_hash))
 
-                            if now > path_expiry:
+                            if now > path_expiry and path_hops != 0:
                                 stale_paths.append(destination_hash)
                                 Transport.should_collect = True
                                 RNS.log(f"Path to {RNS.prettyhexrep(destination_hash)} timed out and was removed", RNS.LOG_PATHING) if RNS.sl(RNS.LOG_PATHING) else None
@@ -1142,14 +1209,20 @@ class Transport:
                                 stale_paths.append(destination_hash)
                                 Transport.should_collect = True
                                 RNS.log(f"Path to {RNS.prettyhexrep(destination_hash)} was removed since the attached interface no longer exists", RNS.LOG_PATHING) if RNS.sl(RNS.LOG_PATHING) else None
-                            elif path_used == 0 and now > path_timestamp + (Transport.unused_path_linger * (Transport.PATH_SLOW_LINGER_FACTOR if slow_interface else 1)):
+                            elif path_hops != 0 and path_used == 0 and now > path_timestamp + (Transport.unused_path_linger * (Transport.PATH_SLOW_LINGER_FACTOR if slow_interface else 1)):
                                 stale_paths.append(destination_hash)
                                 Transport.should_collect = True
                                 RNS.log(f"Removing never used path to {RNS.prettyhexrep(destination_hash)}", RNS.LOG_PATHING) if RNS.sl(RNS.LOG_PATHING) else None
+                            elif path_hops > Transport.HOP_LIMITER:
+                                stale_paths.append(destination_hash)
+                                Transport.should_collect = True
+                                RNS.log(f"Removing excessive hops path to {RNS.prettyhexrep(destination_hash)}", RNS.LOG_PATHING) if RNS.sl(RNS.LOG_PATHING) else None
 
-                        if len(unused_paths) > Transport.PATH_POOL_UNUSED_TARGET:
-                            cull_count = len(unused_paths) - Transport.PATH_POOL_UNUSED_TARGET
-                            RNS.log(f"Culling {cull_count} never used path table entries to reach pool size target {Transport.PATH_POOL_UNUSED_TARGET}", RNS.LOG_DEBUG) if RNS.sl(RNS.LOG_DEBUG) else None
+                        unused_trim        = max(0, used_count-Transport.PATH_POOL_USED_TARGET)
+                        unused_pool_target = max(Transport.PATH_POOL_UNUSED_MIN, Transport.PATH_POOL_UNUSED_MAX-unused_trim)
+                        if len(unused_paths) > unused_pool_target:
+                            cull_count = len(unused_paths) - unused_pool_target
+                            RNS.log(f"Culling {cull_count} never used path table entries to reach pool size target {unused_pool_target}", RNS.LOG_DEBUG) if RNS.sl(RNS.LOG_DEBUG) else None
                             unused_paths.sort()
                             for cull_entry in unused_paths[:cull_count]:
                                 stale_paths.append(cull_entry[2])
@@ -1211,6 +1284,7 @@ class Transport:
                             else:
                                 if tunnel_entry[IDX_TT_IF] and not tunnel_entry[IDX_TT_IF] in Transport.interfaces:
                                     RNS.log(f"Removing non-existent tunnel interface {tunnel_entry[IDX_TT_IF]}", RNS.LOG_EXTREME) if RNS.sl(RNS.LOG_EXTREME) else None
+                                    tunnel_entry[IDX_TT_EXPIRES] = time.time() + Transport.TUNNEL_RECONNECT_WINDOW
                                     tunnel_entry[IDX_TT_IF] = None
 
                                 stale_tunnel_paths = []
@@ -1336,6 +1410,7 @@ class Transport:
                             interface.should_ingress_limit_pr()
                             interface.process_held_announces()
                             if interface.phy_keepalive: interface.send_keepalive()
+                            if interface.wants_tunnel and interface.online: Transport.synthesize_tunnel(interface)
                         Transport.interface_last_jobs = time.time()
                     except Exception as e:
                         RNS.log(f"Error while processing held per-interface announces: {e}", RNS.LOG_WARNING)
@@ -1551,9 +1626,8 @@ class Transport:
     @staticmethod
     def transmit(interface, raw):
         try:
-            if hasattr(interface, "ifac_identity") and interface.ifac_identity != None:
-                interface.process_outgoing(Transport.handle_outgoing_ifac(interface, raw))
-            else: interface.process_outgoing(raw)
+            if interface.ifac_identity != None: interface.process_outgoing(Transport.handle_outgoing_ifac(interface, raw))
+            else:                               interface.process_outgoing(raw)
             Transport.tx_packets += 1
 
         except Exception as e: RNS.log("Error while transmitting on "+str(interface)+". The contained exception was: "+str(e), RNS.LOG_ERROR)
@@ -1670,7 +1744,9 @@ class Transport:
         else:
             stored_hash = False
             if packet.attached_interface: potential_interfaces = [packet.attached_interface]
-            else:                         potential_interfaces = Transport.interfaces
+            else:
+                if not packet.blocked_interfaces: potential_interfaces = Transport.interfaces
+                else: potential_interfaces = [interface for interface in Transport.interfaces if not interface in packet.blocked_interfaces]
 
             for interface in potential_interfaces:
                 if interface.OUT and interface.online:
@@ -1747,11 +1823,6 @@ class Transport:
                                 # allowed, and do not conform to bandwidth caps.
                                 # TODO: Rethink whether this is actually optimal.
                                 if packet.hops > 0:
-
-                                    if not hasattr(interface, "announce_cap"):        interface.announce_cap = RNS.Reticulum.ANNOUNCE_CAP/100.0
-                                    if not hasattr(interface, "announce_allowed_at"): interface.announce_allowed_at = 0
-                                    if not hasattr(interface, "announce_queue"):      interface.announce_queue = []
-
                                     queued_announces = True if len(interface.announce_queue) > 0 else False
                                     if not queued_announces and outbound_time > interface.announce_allowed_at and interface.bitrate != None and interface.bitrate != 0:
                                         tx_time   = (len(packet.raw)*8) / interface.bitrate
@@ -1796,18 +1867,12 @@ class Transport:
                                                     timer.start()
 
                                                     if RNS.sl(RNS.LOG_EXTREME):
-                                                        if wait_time < 1: wait_time_str = str(round(wait_time*1000,2))+"ms"
-                                                        else:             wait_time_str = str(round(wait_time*1,2))+"s"
-                                                        ql_str = str(len(interface.announce_queue))
-                                                        RNS.log("Added announce to queue (height "+ql_str+") on "+str(interface)+" for processing in "+wait_time_str, RNS.LOG_EXTREME)
+                                                        RNS.log(f"Added announce to queue (height {len(interface.announce_queue)}) on {interface} for processing in {RNS.prettyshorttime(wait_time, compact=True, tight=True)}", RNS.LOG_EXTREME)
 
                                                 else:
                                                     if RNS.sl(RNS.LOG_EXTREME):
                                                         wait_time = max(interface.announce_allowed_at - time.time(), 0)
-                                                        if wait_time < 1: wait_time_str = str(round(wait_time*1000,2))+"ms"
-                                                        else:             wait_time_str = str(round(wait_time*1,2))+"s"
-                                                        ql_str = str(len(interface.announce_queue))
-                                                        RNS.log("Added announce to queue (height "+ql_str+") on "+str(interface)+" for processing in "+wait_time_str, RNS.LOG_EXTREME)
+                                                        RNS.log(f"Added announce to queue (height {len(interface.announce_queue)}) on {interface} for processing in {RNS.prettyshorttime(wait_time, compact=True, tight=True)}", RNS.LOG_EXTREME)
 
                                         else: pass
                                 
@@ -1895,8 +1960,7 @@ class Transport:
         if not packet.packet_hash in Transport.packet_hashlist: return True
         else:
             if packet.packet_type == RNS.Packet.ANNOUNCE:
-                if packet.destination_type == RNS.Destination.SINGLE:
-                    return True
+                if packet.destination_type == RNS.Destination.SINGLE: return True
                 else:
                     RNS.log("Dropped invalid announce packet", RNS.LOG_DEBUG) if RNS.sl(RNS.LOG_DEBUG) else None
                     if packet.receiving_interface: packet.receiving_interface.protocol_violation("Announce packet with invalid destination type")
@@ -1906,11 +1970,29 @@ class Transport:
         return False
 
     @staticmethod
-    def inbound(raw, interface=None, tc=None, ifac_handled=False):
-        try: Transport.preprocess_inbound(raw=raw, interface=interface, tc=tc, ifac_handled=ifac_handled)
+    def filtered_inbound(raw=None, interface=None):
+        if interface:
+            raw_len = len(raw) if raw else 0
+            interface.frxb += raw_len
+            if interface.parent_interface: interface.parent_interface.frxb += raw_len
+
+    @staticmethod
+    def accepted_inbound(raw=None, interface=None):
+        if interface:
+            raw_len = len(raw) if raw else 0
+            interface.rxb += raw_len
+            if interface.parent_interface: interface.parent_interface.rxb += raw_len
+
+    @staticmethod
+    def inbound(raw, interface=None, tc=None, ifac_handled=False, no_accounting=False):
+        try:
+            accepted = Transport.preprocess_inbound(raw=raw, interface=interface, tc=tc, ifac_handled=ifac_handled, no_accounting=no_accounting)
+            if accepted: Transport.accepted_inbound(raw=raw, interface=interface) if not no_accounting else None
+            else:        Transport.filtered_inbound(raw=raw, interface=interface) if not no_accounting else None
         except Exception as e:
             RNS.log(f"Error while processing inbound on {interface}: {e}", RNS.LOG_ERROR)
             RNS.trace_exception(e)
+            Transport.filtered_inbound(raw=raw, interface=interface) if not no_accounting else None
 
     @staticmethod
     def handle_ifac(raw, interface):
@@ -1977,25 +2059,29 @@ class Transport:
             return False, None
 
     @staticmethod
-    def preprocess_inbound(raw, interface=None, tc=None, ifac_handled=False):
+    def preprocess_inbound(raw, interface=None, tc=None, ifac_handled=False, no_accounting=False):
+        if not interface:
+            RNS.log(f"No interface set on inbound packet, dropping", RNS.LOG_WARNING)
+            return None
+
         if not Transport.ready:
             wait_start = time.time()
             while not Transport.ready:
                 time.sleep(0.25)
                 if time.time() > wait_start + Transport.READY_WAIT:
                     RNS.log("Inbound packet timed out waiting for transport startup, dropping", RNS.LOG_WARNING)
-                    return
+                    return None
 
         # If interface access codes are enabled,
         # we must authenticate each packet.
         if len(raw) > 2:
-            if interface != None and hasattr(interface, "ifac_identity") and interface.ifac_identity != None:
+            if interface != None and interface.ifac_identity != None:
                 if not ifac_handled:
                     # Check that IFAC flag is set
                     if raw[0] & 0x80 == 0x80:
                         if len(raw) > 2+interface.ifac_size:
                             ifac_valid, raw = Transport.handle_ifac(raw, interface)
-                            if not ifac_valid: return
+                            if not ifac_valid: return None
 
                         else: return interface.ifac_violation("Insufficient packet size for IFAC packet")
 
@@ -2014,23 +2100,25 @@ class Transport:
 
         if Transport.identity == None: return
 
-        if interface and len(raw) > interface.HW_MTU + (interface.ifac_size or 0):
+        if interface and len(raw) > interface.HW_MTU + (interface.ifac_size or 0): # TODO: Check, we shouldn't need to add IFAC size here
             return interface.protocol_violation(f"Frame size exceeded MTU of {interface.HW_MTU} on {interface}")
 
         packet = RNS.Packet(None, raw)
-        if not packet.unpack(): return interface.protocol_violation(f"Malformed packet ({len(raw)} bytes)") if interface else None
+        if not packet.unpack(): return interface.protocol_violation(f"Malformed packet ({len(raw)} bytes)", level=RNS.LOG_EXTREME) if interface else None
+        if interface.hop_limiter and not packet.hops < interface.hop_limiter: return interface.hop_limiter_hit()
         if not packet.hops < Transport.HOP_LIMITER: return interface.hop_limiter_hit()
         if not Transport.packet_filter(packet): return interface.packet_filter_hit()
         traffic_class = tc or Transport.TC_DATA
 
-        Transport.rx_packets += 1
         packet.receiving_interface = interface
         packet.hops += 1
 
         # Ingress limit announces early
         if packet.packet_type == RNS.Packet.ANNOUNCE:
+            if len(raw) > RNS.Reticulum.MTU: return packet.receiving_interface.protocol_violation(f"Excessive announce packet frame size of {len(raw)} bytes")
+            if packet.header_type == RNS.Packet.HEADER_1 and RNS.Reticulum.MTU-len(raw) < RNS.Reticulum.TRUNCATED_HASHLENGTH//8: return packet.receiving_interface.protocol_violation(f"Excessive announce payload of {len(packet.data)} bytes")
+            if len(packet.data) < RNS.Identity.KEYSIZE//8+RNS.Identity.NAME_HASH_LENGTH//8+10: return packet.receiving_interface.protocol_violation(f"Insufficient announce payload of {len(packet.data)} bytes")
             name_hash = packet.data[RNS.Identity.KEYSIZE//8:RNS.Identity.KEYSIZE//8+RNS.Identity.NAME_HASH_LENGTH//8]
-            if len(name_hash) != RNS.Identity.NAME_HASH_LENGTH//8: return packet.receiving_interface.protocol_violation(f"Malformed announce packet with size {len(packet.data)}")
 
             if Transport.blocked_destination_types and name_hash in Transport.blocked_destination_types: return
             if Transport.required_destinations_only:
@@ -2039,42 +2127,55 @@ class Transport:
                 elif Transport.is_local_client_interface(packet.receiving_interface):    allowed = True if packet.hops == 1 else False # 1 == 0 really, yes it's weird  ~. . .~
                 elif Transport.interface_to_shared_instance(packet.receiving_interface): allowed = True if packet.hops == 1 else False # 1 == 0 really, yes it's weird    `-`
                 else:                                                                    allowed = False
-                if not allowed: return
+                if not allowed: return packet.receiving_interface.filtered_announce()
 
-            if len(raw) > RNS.Reticulum.MTU: return packet.receiving_interface.protocol_violation(f"Excessive announce packet frame size of {len(raw)} bytes") if packet.receiving_interface else None
+            path_entry = Transport.path_table.get(packet.destination_hash)
+            announced_destination_known = path_entry != None
+            if announced_destination_known:
+                # Prefilter announces we can already now determine would
+                # never provide path table updates or other functionality
+                prefilter_conditions  = packet.context != RNS.Packet.PATH_RESPONSE                           \
+                                        and not packet.destination_hash in Transport.path_requests           \
+                                        and not packet.destination_hash in Transport.discovery_path_requests \
+                                        and not packet.destination_hash in Transport.announce_table          \
+
+                if prefilter_conditions and not Transport.announce_prefilter(packet, path_entry):
+                    packet.receiving_interface.received_announce(size=0)
+                    return packet.receiving_interface.filtered_announce()
+
             if traffic_class < Transport.TC_ANNOUNCE: traffic_class = Transport.TC_ANNOUNCE
             announce_signature_valid = RNS.Identity.validate_announce(packet, only_validate_signature=True, signal_blackholed=True, signal_stamp=True)
-            if   announce_signature_valid == "blackholed":    return None
-            elif announce_signature_valid == "no_stamp":      return None
-            elif announce_signature_valid == "invalid_stamp": return None
+            if   announce_signature_valid == "blackholed":    return packet.receiving_interface.filtered_announce()
+            elif announce_signature_valid == "no_stamp":      return packet.receiving_interface.filtered_announce()
+            elif announce_signature_valid == "invalid_stamp": return packet.receiving_interface.filtered_announce()
             elif not announce_signature_valid:
-                return packet.receiving_interface.protocol_violation(f"Invalid announce signature for {RNS.prettyhexrep(packet.destination_hash)}") if packet.receiving_interface else None
+                return packet.receiving_interface.protocol_violation(f"Invalid announce signature for {RNS.prettyhexrep(packet.destination_hash)}")
 
-            elif packet.receiving_interface != None: packet.receiving_interface.received_announce(size=len(packet.raw))
-            Transport.announce_rxc += 1
-
-            announced_destination_known = packet.destination_hash in Transport.path_table
+            announce_size = len(raw)
             if not announced_destination_known:
                 # This is an unknown destination, and we'll apply
                 # potential ingress limiting. Already known
                 # destinations will have re-announces controlled
                 # by normal announce rate limiting.
                 if packet.destination_hash in Transport.path_requests or packet.destination_hash in Transport.discovery_path_requests:
-                    # RNS.log(f"Skipping ingress limit check for {RNS.prettyhexrep(packet.destination_hash)} due to waiting path requests", RNS.LOG_DEBUG) if RNS.sl(RNS.LOG_DEBUG) else None
-                    pass
+                    RNS.log(f"Skipping ingress limit check for {RNS.prettyhexrep(packet.destination_hash)} due to waiting path requests", RNS.LOG_PATHING) if RNS.sl(RNS.LOG_PATHING) else None
 
                 elif packet.receiving_interface.should_ingress_limit():
                     packet.receiving_interface.hold_announce(packet)
-                    return
+                    packet.receiving_interface.received_announce(size=0)
+                    return False
+
+            packet.receiving_interface.received_announce(size=announce_size)
+            Transport.announce_rxc += 1
 
         # Ingress limit path requests early
         elif packet.destination_hash == Transport.pr_destination_hash:
             if traffic_class < Transport.TC_PATH_REQUEST: traffic_class = Transport.TC_PATH_REQUEST
             if not len(packet.data) >= RNS.Identity.TRUNCATED_HASHLENGTH//8: return
-            elif len(packet.data) > Transport.PR_STAMPED_LENGTH: return packet.receiving_interface.protocol_violation(f"Excessive path request size of {len(packet.data)} bytes") if packet.receiving_interface else None
+            elif len(packet.data) > Transport.PR_STAMPED_LENGTH: return packet.receiving_interface.protocol_violation(f"Excessive path request size of {len(packet.data)} bytes")
             else:
                 pr = Transport.parse_path_request(packet.data)
-                if pr == None: return packet.receiving_interface.protocol_violation("Tagless path request", level=RNS.LOG_PATHING) if packet.receiving_interface else None
+                if pr == None: return packet.receiving_interface.protocol_violation("Tagless path request", level=RNS.LOG_PATHING)
                 else:
                     destination_hash = pr[0]
                     tag_bytes        = pr[2]
@@ -2083,7 +2184,7 @@ class Transport:
 
                     pr_length = len(packet.data)
                     if pr_length != Transport.PR_STAMPED_LENGTH and pr_length != Transport.PR_LENGTH and pr_length != Transport.PR_LEGACY_LENGTH: # TODO: Only allow stamped size after transition
-                        if packet.receiving_interface: return packet.receiving_interface.protocol_violation(f"Invalid path request size {pr_length}", level=RNS.LOG_PATHING)
+                        return packet.receiving_interface.protocol_violation(f"Invalid path request size {pr_length}", level=RNS.LOG_PATHING)
 
                     unique_tag = destination_hash+tag_bytes
 
@@ -2126,9 +2227,9 @@ class Transport:
                         else: RNS.log(f"Unstamped path request for {RNS.prettyhexrep(destination_hash)}", RNS.LOG_EXTREME) if RNS.sl(RNS.LOG_EXTREME) else None # TODO: Remove after transition, simply drop
 
                         if not stamp_ok:
-                            if Transport.STAMPS_ENFORCED: return
+                            if Transport.STAMPS_ENFORCED: return None
 
-                    if packet.receiving_interface: packet.receiving_interface.received_path_request(size=len(raw))
+                    packet.receiving_interface.received_path_request(size=len(raw))
                     Transport.pr_rxc += 1
                     if interface.should_ingress_limit_pr():
                         traffic_class = Transport.TC_INGRESS_LIMITED
@@ -2155,19 +2256,22 @@ class Transport:
 
                                     Transport.discovery_path_requests[destination_hash] = pr_entry
 
-                        return
+                        return True
 
                     # TODO: Add early filtering here for non-transport nodes; there's no
                     # reason to process further if we know we don't have the destination
                     # locally on this system. Might need adding a local_client_dest_map,
                     # but this will need to be kept *tightly* in-sync.
 
-        if not Transport.USE_INBOUND_QUEUE: return Transport._inbound(packet)
+        Transport.rx_packets += 1
+        if not Transport.USE_INBOUND_QUEUE: Transport._inbound(packet)
         else:
             if traffic_class == Transport.TC_INGRESS_LIMITED: packet.traffic_class = Transport.TC_INGRESS_LIMITED
             try: Transport.inbound_queues.put(traffic_class, packet, block=False)
             except Full: RNS.log(f"Dropping inbound packet, queue is full (tc={traffic_class})", RNS.LOG_EXTREME) if RNS.sl(RNS.LOG_EXTREME) else None
             except Exception as e: RNS.log(f"Error while inserting into inbound queue: {e}", RNS.LOG_ERROR)
+
+        return True
 
     @staticmethod
     def inbound_job():
@@ -2369,7 +2473,8 @@ class Transport:
                                             packet.hops,                    # 5: Taken hops
                                             packet.destination_hash,        # 6: Original destination hash
                                             False,                          # 7: Validated
-                                            proof_timeout ]                 # 8: Proof timeout timestamp
+                                            proof_timeout,                  # 8: Proof timeout timestamp
+                                            0 ]                             # 9: Traffic counter
 
                             with Transport.link_table_lock: Transport.link_table[RNS.Link.link_id_from_lr_packet(packet)] = link_entry
                             link_request_handled = True
@@ -2400,6 +2505,9 @@ class Transport:
                     if not link_entry[IDX_LT_VALIDATED]:
                         RNS.log(f"Pre-validation link packet from {packet.receiving_interface}", RNS.LOG_WARNING) # TODO: Remove
                         return packet.receiving_interface.protocol_violation("Link packet received before link validation") if packet.receiving_interface else None
+
+                    if not Transport.is_local_client_interface(packet.receiving_interface):
+                        Transport.link_rxb += len(packet.raw)
 
                     # If receiving and outbound interface is
                     # the same for this link, direction doesn't
@@ -2434,8 +2542,11 @@ class Transport:
                         new_raw += packet.raw[2:]
                         Transport.transmit(outbound_interface, new_raw)
 
+                        raw_len = len(new_raw)
                         active_time = time.time()
+                        if not Transport.is_local_client_interface(outbound_interface): Transport.link_txb += raw_len
                         Transport.link_table[packet.destination_hash][IDX_LT_TIMESTAMP] = active_time
+                        Transport.link_table[packet.destination_hash][IDX_LT_TRXB] += raw_len
                         link_path_entry = Transport.path_table.get(Transport.link_table[packet.destination_hash][IDX_LT_DSTHASH])
                         if link_path_entry: link_path_entry[IDX_PT_USED] = active_time
 
@@ -2497,6 +2608,7 @@ class Transport:
                     if not random_blob: return packet.receiving_interface.protocol_violation("No random blob in data") if packet.receiving_interface else None
 
                     with Transport.inbound_announce_lock:
+                        table_insertion_only = False
                         existing_path_entry = Transport.path_table.get(packet.destination_hash)
                         announced_destination_known = existing_path_entry != None
                         if not announced_destination_known:
@@ -2574,9 +2686,16 @@ class Transport:
                                         if Transport.path_is_unresponsive(packet.destination_hash):
                                             RNS.log("Replacing path table entry for "+str(RNS.prettyhexrep(packet.destination_hash))+" with new announce, since previously tried path was unresponsive", RNS.LOG_PATHING) if RNS.sl(RNS.LOG_PATHING) else None
                                             should_add = True
+                                            table_insertion_only = True
                                         else: should_add = False
 
-                        if should_add:
+                        if not should_add:
+                            waiting_announce = Transport.announce_table.get(packet.destination_hash, None)
+                            if waiting_announce and waiting_announce[IDX_AT_PACKET].packet_hash == packet.packet_hash:
+                                if not packet.receiving_interface.shared_medium:
+                                    waiting_announce[IDX_AT_DEDUP_IFS].add(packet.receiving_interface)
+
+                        else:
                             now = time.time()
                             is_from_local_client = Transport.from_local_client(packet)
 
@@ -2611,28 +2730,33 @@ class Transport:
                                         retransmit_timeout = now
                                         retries = Transport.PATHFINDER_R
 
-                                    with Transport.announce_table_lock:
-                                        Transport.announce_table[packet.destination_hash] = [
-                                            now,                # 0: IDX_AT_TIMESTAMP
-                                            retransmit_timeout, # 1: IDX_AT_RTRNS_TMO
-                                            retries,            # 2: IDX_AT_RETRIES
-                                            received_from,      # 3: IDX_AT_RCVD_IF
-                                            announce_hops,      # 4: IDX_AT_HOPS
-                                            packet,             # 5: IDX_AT_PACKET
-                                            local_rebroadcasts, # 6: IDX_AT_LCL_RBRD
-                                            block_rebroadcasts, # 7: IDX_AT_BLCK_RBRD
-                                            attached_interface, # 8: IDX_AT_ATTCHD_IF
-                                        ]
+                                    if not table_insertion_only:
+                                        with Transport.announce_table_lock:
+                                            Transport.announce_table[packet.destination_hash] = [
+                                                now,                # 0: IDX_AT_TIMESTAMP
+                                                retransmit_timeout, # 1: IDX_AT_RTRNS_TMO
+                                                retries,            # 2: IDX_AT_RETRIES
+                                                received_from,      # 3: IDX_AT_RCVD_IF
+                                                announce_hops,      # 4: IDX_AT_HOPS
+                                                packet,             # 5: IDX_AT_PACKET
+                                                local_rebroadcasts, # 6: IDX_AT_LCL_RBRD
+                                                block_rebroadcasts, # 7: IDX_AT_BLCK_RBRD
+                                                attached_interface, # 8: IDX_AT_ATTCHD_IF
+                                                set(),              # 9: IDX_AT_DEDUP_IFS
+                                            ]
 
                             elif is_from_local_client and packet.context == RNS.Packet.PATH_RESPONSE:
                                 # If this is a path response from a local client,
                                 # check if any external interfaces have pending
                                 # path requests.
+                                Transport.mark_path_responsive(packet.destination_hash)
                                 with Transport.pending_local_prs_lock:
                                     if packet.destination_hash in Transport.pending_local_path_requests:
                                         desiring_interface = Transport.pending_local_path_requests.pop(packet.destination_hash)
                                         retransmit_timeout = now
-                                        retries = Transport.PATHFINDER_R
+                                        retries            = Transport.PATHFINDER_R
+                                        attached_interface = desiring_interface
+                                        block_rebroadcasts = True
 
                                         with Transport.announce_table_lock:
                                             Transport.announce_table[packet.destination_hash] = [
@@ -2644,7 +2768,8 @@ class Transport:
                                                 packet,
                                                 local_rebroadcasts,
                                                 block_rebroadcasts,
-                                                attached_interface
+                                                attached_interface,
+                                                set(),
                                             ]
 
                             # If we have any local clients connected, we re-
@@ -2726,7 +2851,9 @@ class Transport:
                                 path_table_entry = [now, received_from, announce_hops, expires, random_blobs, packet.receiving_interface, packet.packet_hash, path_used]
                                 with Transport.path_table_lock: Transport.path_table[packet.destination_hash] = path_table_entry
 
-                            Transport.mark_path_unknown_state(packet.destination_hash)
+                            if is_from_local_client: Transport.mark_path_responsive(packet.destination_hash)
+                            else:                    Transport.mark_path_unknown_state(packet.destination_hash)
+
                             if RNS.sl(RNS.LOG_PATHING):
                                 destination_value = RNS.Identity.recall_stamp_value(packet.destination_hash)
                                 value_str = f" (v:{RNS.prettycost(destination_value)})" if destination_value else " (v:n)"
@@ -3040,48 +3167,129 @@ class Transport:
     #####################
 
     @staticmethod
-    def synthesize_tunnel(interface):
+    def synthesize_tunnel(interface, reverse=False):
+        if not Transport.identity: return
+        if not reverse and not interface.wants_tunnel: return
+
         try:
+            ext_info = { RNS.Discovery.TRANSPORT_IMPL: RNS.Discovery.IMPLEMENTATION_NAME,
+                         RNS.Discovery.TRANSPORT_VERS: RNS.Discovery.RNS_VERSION,
+                         RNS.Discovery.TRANSPORT:      RNS.Reticulum.transport_enabled(),
+                         RNS.Discovery.DST_COST:       interface.destination_cost,
+                         RNS.Discovery.PR_COST:        interface.pr_cost }
+
             interface_hash = interface.get_hash()
-            public_key     = RNS.Transport.identity.get_public_key()
+            public_key     = Transport.identity.get_public_key()
             random_hash    = RNS.Identity.get_random_hash()
             
             tunnel_id_data = public_key+interface_hash
             tunnel_id      = RNS.Identity.full_hash(tunnel_id_data)
+            ext_payload    = umsgpack.packb(ext_info)
 
-            signed_data    = tunnel_id_data+random_hash
+            signed_data    = tunnel_id_data+random_hash+ext_payload
             signature      = Transport.identity.sign(signed_data)
-            
-            data           = signed_data+signature
+
+            data           = tunnel_id_data+random_hash+signature+ext_payload
 
             tnl_snth_dst   = RNS.Destination(None, RNS.Destination.OUT, RNS.Destination.PLAIN, Transport.APP_NAME, "tunnel", "synthesize")
 
             packet = RNS.Packet(tnl_snth_dst, data, packet_type = RNS.Packet.DATA, transport_type = RNS.Transport.BROADCAST, header_type = RNS.Packet.HEADER_1, attached_interface = interface)
-            packet.send()
+            interface.synthesis_emitted = True
+
+            if interface.online:                        packet.send()
+            elif hasattr(interface, "early_synthesis"): interface.early_synthesis(packet)
+            else:                                       return
 
             interface.wants_tunnel = False
+            if not reverse: interface.local_tunnel_id = tunnel_id
 
         except Exception as e: RNS.log(f"Could not synthesize tunnel for {interface}: {e}", RNS.LOG_ERROR)
 
     @staticmethod
     def tunnel_synthesize_handler(data, packet):
         try:
-            expected_length = RNS.Identity.KEYSIZE//8+RNS.Identity.HASHLENGTH//8+RNS.Reticulum.TRUNCATED_HASHLENGTH//8+RNS.Identity.SIGLENGTH//8
-            if len(data) == expected_length:
-                public_key     = data[:RNS.Identity.KEYSIZE//8]
-                interface_hash = data[RNS.Identity.KEYSIZE//8:RNS.Identity.KEYSIZE//8+RNS.Identity.HASHLENGTH//8]
+            if not packet.receiving_interface: return
+            if not packet.receiving_interface.tunnels_allowed: return
+            if packet.receiving_interface.remote_transport: return packet.receiving_interface.protocol_violation(f"Tunnel synthesis packet on already established tunnel")
+            if packet.receiving_interface.synthesis_received: return packet.receiving_interface.protocol_violation(f"Additional synthesis packet received")
+            interface = packet.receiving_interface
+            interface.synthesis_received = True
+
+            data_len     = len(data)
+            max_len      = RNS.Packet.MDU
+            required_len = RNS.Identity.KEYSIZE//8+RNS.Identity.HASHLENGTH//8+RNS.Reticulum.TRUNCATED_HASHLENGTH//8+RNS.Identity.SIGLENGTH//8
+            if data_len > max_len: return interface.protocol_violation("Excessive tunnel synthesis packet size")
+            if data_len < required_len: return interface.protocol_violation("Insufficient tunnel synthesis packet size")
+            else:
+                key_size       = RNS.Identity.KEYSIZE//8
+                sig_len        = RNS.Identity.SIGLENGTH//8
+                hash_len       = RNS.Identity.HASHLENGTH//8
+                trunc_hash_len = RNS.Reticulum.TRUNCATED_HASHLENGTH//8
+
+                ext_payload    = b""
+                public_key     = data[:key_size]
+                interface_hash = data[key_size:key_size+hash_len]
                 tunnel_id_data = public_key+interface_hash
                 tunnel_id      = RNS.Identity.full_hash(tunnel_id_data)
-                random_hash    = data[RNS.Identity.KEYSIZE//8+RNS.Identity.HASHLENGTH//8:RNS.Identity.KEYSIZE//8+RNS.Identity.HASHLENGTH//8+RNS.Reticulum.TRUNCATED_HASHLENGTH//8]
+                random_hash    = data[key_size+hash_len:key_size+hash_len+trunc_hash_len]
+
+                if data_len > required_len:
+                    ext_payload = data[required_len:]
                 
-                signature      = data[RNS.Identity.KEYSIZE//8+RNS.Identity.HASHLENGTH//8+RNS.Reticulum.TRUNCATED_HASHLENGTH//8:expected_length]
-                signed_data    = tunnel_id_data+random_hash
+                signature      = data[key_size+hash_len+trunc_hash_len:key_size+hash_len+trunc_hash_len+sig_len]
+                signed_data    = tunnel_id_data+random_hash+ext_payload
 
                 remote_transport_identity = RNS.Identity(create_keys=False)
                 remote_transport_identity.load_public_key(public_key)
 
-                if remote_transport_identity.validate(signature, signed_data):
-                    Transport.handle_tunnel(tunnel_id, packet.receiving_interface)
+                if not remote_transport_identity.validate(signature, signed_data):
+                    RNS.log(f"Invalid tunnel synthesis signature, tearing down {interface}", RNS.LOG_DEBUG) if RNS.sl(RNS.LOG_DEBUG) else None
+                    RNS.Reticulum.get_instance()._detach_interface(None, interface_instance=interface, internal_forced=True)
+
+                else:
+                    if remote_transport_identity.hash in Transport.blackholed_identities:
+                        RNS.log(f"Tunnel synthesis from blackholed transport node {RNS.prettyhexrep(remote_transport_identity.hash)}, tearing down {interface}", RNS.LOG_DEBUG) if RNS.sl(RNS.LOG_DEBUG) else None
+                        RNS.Reticulum.get_instance()._detach_interface(None, interface_instance=interface, internal_forced=True)
+
+                    else:
+                        if ext_payload:
+                            try: ext_payload = umsgpack.unpackb(ext_payload)
+                            except Exception as e: return interface.protocol_violation("Undecodable ext_payload in tunnel synthesis packet")
+                            if type(ext_payload) != dict: return interface.protocol_violation("Invalid ext_payload data type in tunnel synthesis packet")
+                            if not RNS.Discovery.TRANSPORT_IMPL in ext_payload: return interface.protocol_violation("Missing implementation info in tunnel synthesis packet")
+                            if not RNS.Discovery.TRANSPORT_VERS in ext_payload: return interface.protocol_violation("Missing version info in tunnel synthesis packet")
+                            if not RNS.Discovery.TRANSPORT      in ext_payload: return interface.protocol_violation("Missing transport status in tunnel synthesis packet")
+                            if not RNS.Discovery.DST_COST       in ext_payload: return interface.protocol_violation("Missing destination cost in tunnel synthesis packet")
+                            if not RNS.Discovery.PR_COST        in ext_payload: return interface.protocol_violation("Missing path request cost in tunnel synthesis packet")
+
+                            try:
+                                ext_impl_name = ext_payload[RNS.Discovery.TRANSPORT_IMPL]
+                                ext_impl_vers = ext_payload[RNS.Discovery.TRANSPORT_VERS]
+                                ext_transport = ext_payload[RNS.Discovery.TRANSPORT]
+                                ext_dst_cost  = ext_payload[RNS.Discovery.DST_COST]
+                                ext_pr_cost   = ext_payload[RNS.Discovery.PR_COST]
+                                remote_impl   = RNS.Discovery.InterfaceAnnounceHandler.sanitize_name(ext_impl_name)
+                                remote_vers   = RNS.Discovery.version_tuple(ext_impl_vers)
+
+                                if not remote_vers: return interface.protocol_violation("Invalid version info in tunnel synthesis packet")
+                                if not remote_impl or not remote_impl == ext_impl_name: return interface.protocol_violation("Invalid implementation info in tunnel synthesis packet")
+                                if not type(ext_dst_cost)  == float: return interface.protocol_violation("Invalid destination cost in tunnel synthesis packet")
+                                if not type(ext_pr_cost)   == float: return interface.protocol_violation("Invalid path request cost in tunnel synthesis packet")
+                                if not type(ext_transport) == bool:  return interface.protocol_violation("Invalid transport status in tunnel synthesis packet")
+
+                                interface.remote_impl      = remote_impl
+                                interface.remote_vers      = remote_vers
+                                interface.remote_dst_cost  = quantize_cost(ext_dst_cost)
+                                interface.remote_pr_cost   = quantize_cost(ext_pr_cost)
+                                interface.remote_is_tn     = ext_transport
+
+                                if not interface.synthesis_emitted: Transport.synthesize_tunnel(interface, reverse=True)
+
+                            except Exception as e: return interface.protocol_violation(f"Tunnel synthesis parsing caused exception: {e}")
+
+                        if not interface.local_tunnel_id: interface.tunnel_id = tunnel_id
+                        interface.remote_transport = remote_transport_identity
+                        if not interface.local_tunnel_id: Transport.handle_tunnel(tunnel_id, interface)
 
         except Exception as e:
             RNS.log("An error occurred while validating tunnel establishment packet.", RNS.LOG_DEBUG) if RNS.sl(RNS.LOG_DEBUG) else None
@@ -3103,14 +3311,12 @@ class Transport:
             paths = {}
             with Transport.tunnels_lock:
                 tunnel_entry = [tunnel_id, interface, paths, expires]
-                interface.tunnel_id = tunnel_id
                 Transport.tunnels[tunnel_id] = tunnel_entry
         else:
             RNS.log("Tunnel endpoint "+RNS.prettyhexrep(tunnel_id)+" reappeared. Restoring paths...", RNS.LOG_PATHING) if RNS.sl(RNS.LOG_PATHING) else None
             tunnel_entry = Transport.tunnels[tunnel_id]
             tunnel_entry[IDX_TT_IF] = interface
             tunnel_entry[IDX_TT_EXPIRES] = expires
-            interface.tunnel_id = tunnel_id
             paths = tunnel_entry[IDX_TT_PATHS]
 
             deprecated_paths = []
@@ -3445,7 +3651,7 @@ class Transport:
                 # cache, replay it to the Transport instance,
                 # so that it can be directed towards it original
                 # destination.
-                Transport.inbound(packet.raw, packet.receiving_interface, ifac_handled=True)
+                Transport.inbound(packet.raw, packet.receiving_interface, ifac_handled=True, no_accounting=True)
                 return True
 
             else: return False
@@ -3457,7 +3663,7 @@ class Transport:
         if cached_packet:
             # The packet was found in the local cache,
             # replay it to the Transport instance.
-            Transport.inbound(cached_packet.raw, cached_packet.receiving_interface, ifac_handled=True)
+            Transport.inbound(cached_packet.raw, cached_packet.receiving_interface, ifac_handled=True, no_accounting=True)
         else:
             # The packet is not in the local cache,
             # query the network.
@@ -3580,23 +3786,33 @@ class Transport:
     def link_distribution():
         link_destinations = {}
 
-        # TODO: Finish implementation
-        return link_destinations
+        try:
+            for link_id in Transport.link_table:
+                link_entry = Transport.link_table.get(link_id)
+                if link_entry:
+                    active           = link_entry[IDX_LT_VALIDATED]
+                    link_destination = link_entry[IDX_LT_DSTHASH]
+                    link_traffic     = link_entry[IDX_LT_TRXB]
+                    from_interface   = link_entry[IDX_LT_RCVD_IF]
+                    from_ifhash      = from_interface.get_hash()
 
-        # try:
-        #     for link_id in Transport.link_table:
-        #         link_entry = Transport.link_table.get(link_id)
-        #         if link_entry:
-        #             link_destination = link_entry[IDX_LT_DSTHASH]
-        #             active           = link_entry[IDX_LT_VALIDATED]
+                    entry = link_destinations.get(link_destination, None)
+                    if not entry:
+                        entry = { "active": 0, "pending": 0,
+                                  "traffic": 0, "from_ifs": [] }
 
-        #             if not link_destination in link_destinations:
-        #                 link_destinations[link_destination] = {}
+                        link_destinations[link_destination] = entry
 
-        #             else:
-        #                 pass
+                    entry["traffic"] += link_traffic
+                    if not from_ifhash in entry["from_ifs"]: entry["from_ifs"].append(from_ifhash)
+                    if active: entry["active"]  += 1
+                    else:      entry["pending"] += 1
 
-        # except Exception as e: RNS.log(f"Error while getting link distribution stats: {e}", RNS.LOG_DEBUG)
+
+            return link_destinations
+
+        except Exception as e: RNS.log(f"Error while getting link distribution stats: {e}", RNS.LOG_DEBUG)
+        return {}
 
     #################
     # Path Handling #
@@ -3665,6 +3881,10 @@ class Transport:
             return False
 
     @staticmethod
+    def get_path_state(destination_hash):
+        return Transport.path_states.get(destination_hash, Transport.STATE_UNKNOWN)
+
+    @staticmethod
     def await_path(destination_hash, timeout=None, on_interface=None):
         """
         Requests a path to the destination from the network and
@@ -3722,10 +3942,6 @@ class Transport:
         packet = RNS.Packet(path_request_dst, path_request_data, packet_type = RNS.Packet.DATA, transport_type = RNS.Transport.BROADCAST, header_type = RNS.Packet.HEADER_1, attached_interface = on_interface)
 
         if on_interface != None and recursive:
-            if not hasattr(on_interface, "announce_cap"):        on_interface.announce_cap = RNS.Reticulum.ANNOUNCE_CAP/100.0
-            if not hasattr(on_interface, "announce_allowed_at"): on_interface.announce_allowed_at = 0
-            if not hasattr(on_interface, "announce_queue"):      on_interface.announce_queue = []
-
             queued_announces = True if len(on_interface.announce_queue) > 0 else False
             if queued_announces:
                 RNS.log("Blocking recursive path request on "+str(on_interface)+" due to queued announces", RNS.LOG_EXTREME) if RNS.sl(RNS.LOG_EXTREME) else None
@@ -3866,7 +4082,7 @@ class Transport:
                         Transport.held_announces[packet.destination_hash] = held_entry
                     
                     with Transport.announce_table_lock:
-                        Transport.announce_table[packet.destination_hash] = [now, retransmit_timeout, retries, received_from, announce_hops, packet, local_rebroadcasts, block_rebroadcasts, attached_interface]
+                        Transport.announce_table[packet.destination_hash] = [now, retransmit_timeout, retries, received_from, announce_hops, packet, local_rebroadcasts, block_rebroadcasts, attached_interface, set()]
 
                     if not Transport.owner.is_connected_to_shared_instance: RNS.Identity._used_destination_data(packet.destination_hash)
 
@@ -4092,20 +4308,20 @@ class Transport:
 
     @staticmethod
     def is_local_client_interface(interface):
-        if hasattr(interface, "parent_interface"):
-            if hasattr(interface.parent_interface, "is_local_shared_instance"): return True
-            else:                                                               return False
-        else:                                                                   return False
+        if interface.parent_interface:
+            if interface.parent_interface.is_local_shared_instance: return True
+            else:                                                   return False
+        else:                                                       return False
 
     @staticmethod
     def is_shared_instance(interface):
-        if hasattr(interface, "is_local_shared_instance"): return True
-        else:                                              return False
+        if interface.is_local_shared_instance: return True
+        else:                                  return False
 
     @staticmethod
     def interface_to_shared_instance(interface):
-        if hasattr(interface, "is_connected_to_shared_instance"): return True
-        else:                                                     return False
+        if interface.is_connected_to_shared_instance: return True
+        else:                                         return False
 
     @staticmethod
     def interface_hashes():
@@ -4242,6 +4458,26 @@ class Transport:
         announce_emitted = Transport.timebase_from_random_blob(random_blob)
 
         return announce_emitted
+
+    @staticmethod
+    def announce_prefilter(announce_packet, path_entry):
+        destination_hash = announce_packet.destination_hash
+        receiving_interface = path_entry[IDX_PT_RVCD_IF]
+        if receiving_interface == None: return True
+
+        announce_emitted = RNS.Transport.announce_emitted(announce_packet)
+        path_timebase = 0
+        for random_blob in path_entry[IDX_PT_RANDBLOBS][:]:
+            emitted = RNS.Transport.timebase_from_random_blob(random_blob)
+            if emitted > path_timebase: path_timebase = emitted
+            if path_timebase > announce_emitted: break
+
+        if announce_emitted > path_timebase: return True
+        if announce_emitted < path_timebase: return False
+        if announce_packet.receiving_interface.gravity > receiving_interface.gravity:
+            return True
+
+        return RNS.Transport.path_states.get(destination_hash) == RNS.Transport.STATE_UNRESPONSIVE
 
     #####################
     # State Persistence #
@@ -4463,12 +4699,20 @@ class Transport:
             Transport.saving_tunnel_table = False
 
     @staticmethod
+    def save_announce_rate_table(background=False):
+        if RNS.Reticulum.transport_enabled() and not Transport.owner.is_connected_to_shared_instance:
+            RNS.log("Saving announce rate table to storage...", RNS.LOG_DEBUG) if RNS.sl(RNS.LOG_DEBUG) else None
+            st = time.time(); Transport.announce_rate_table.persist(RNS.Reticulum.storagepath+"/announce_rate_table")
+            RNS.log(f"Saved announce rate table to storage in {RNS.prettyshorttime(time.time()-st, compact=True)}", RNS.LOG_DEBUG) if RNS.sl(RNS.LOG_DEBUG) else None
+
+    @staticmethod
     def persist_data(background=False):
         if Transport.persist_lock.locked(): return
         with Transport.persist_lock:
             Transport.save_packet_hashlist(background=background)
             Transport.save_path_table(background=background)
             Transport.save_tunnel_table(background=background)
+            Transport.save_announce_rate_table(background=background)
 
     ########################
     # Blackhole Management #
@@ -4585,6 +4829,15 @@ class Transport:
             ms = "" if len(drop_destinations) == 1 else "s"
             RNS.log(f"Removed {len(drop_destinations)} destination{ms} associated with blackholed identities from path table", RNS.LOG_INFO)
 
+        detach_interfaces = []
+        for interface in Transport.interfaces:
+            if interface.remote_transport and interface.remote_transport.hash in Transport.blackholed_identities:
+                detach_interfaces.append(interface)
+
+        for interface in detach_interfaces:
+            RNS.log(f"Tearing down {interface} from blackholed transport node {RNS.prettyhexrep(interface.remote_transport.hash)}", RNS.LOG_INFO)
+            RNS.Reticulum.get_instance()._detach_interface(None, interface_instance=interface, internal_forced=True)
+
     @staticmethod
     def blackhole_list_handler(path, data, request_id, link_id, remote_identity, requested_at):
         try: return Transport.blackholed_identities
@@ -4622,11 +4875,19 @@ class Transport:
     @staticmethod
     def block_destination_type(full_name):
         try:
-            name_hash = RNS.Destination.name_hash(full_name)
+            name_hash = None
+            if not full_name: return
+            if full_name.startswith("<") and full_name.endswith(">"):
+                full_name = full_name[1:1+RNS.Identity.NAME_HASH_LENGTH//8*2]
+                try: name_hash = bytes.fromhex(full_name)
+                except: name_hash = None
+
+            name_hash = name_hash or RNS.Destination.name_hash(full_name)
             with Transport.destination_filters_lock:
                 Transport.blocked_destination_types[name_hash] = [True]
                 Transport.client_destination_types.pop(name_hash, None)
                 Transport.destination_type_map[name_hash] = full_name
+                Transport.flagged_type_map[name_hash] = full_name
             RNS.log(f"Blocked {full_name} {RNS.prettyhexrep(name_hash)} destinations", RNS.LOG_DEBUG)
             return True
         except Exception as e: RNS.log(f"Could not add {full_name} destination type to blocked list: {e}", RNS.LOG_ERROR)
@@ -4635,7 +4896,14 @@ class Transport:
     @staticmethod
     def allow_destination_type(full_name):
         try:
-            name_hash = RNS.Destination.name_hash(full_name)
+            name_hash = None
+            if not full_name: return
+            if full_name.startswith("<") and full_name.endswith(">"):
+                full_name = full_name[1:1+RNS.Identity.NAME_HASH_LENGTH//8*2]
+                try: name_hash = bytes.fromhex(full_name)
+                except: name_hash = None
+
+            name_hash = name_hash or RNS.Destination.name_hash(full_name)
             with Transport.destination_filters_lock:
                 Transport.allowed_destination_types[name_hash] = [True]
                 Transport.destination_type_map[name_hash] = full_name
@@ -4692,7 +4960,9 @@ class Transport:
 
     @staticmethod
     def destination_type_name(name_hash):
-        return f"<{Transport.destination_type_map.get(name_hash, 'unknown')}>"
+        if   name_hash in Transport.destination_type_map: return Transport.destination_type_map[name_hash]
+        elif name_hash in Transport.flagged_type_map:     return Transport.flagged_type_map[name_hash]
+        else:                                             return RNS.hexrep(name_hash, delimit=False)
 
     ###################
     # Various Helpers #
@@ -4706,9 +4976,10 @@ class Transport:
 
     @staticmethod
     def exit_handler():
+        if not os.getpid() == RNS.Reticulum.get_instance_pid(): return
         Transport._should_run = False
         Transport.void_queues()
-        if not Transport.owner.is_connected_to_shared_instance:
+        if hasattr(Transport, "owner") and not Transport.owner.is_connected_to_shared_instance:
             Transport.persist_data()
             if Transport.announce_cache != None: Transport.announce_cache.flush()
 
@@ -4887,6 +5158,7 @@ IDX_AT_PACKET    = 5
 IDX_AT_LCL_RBRD  = 6
 IDX_AT_BLCK_RBRD = 7
 IDX_AT_ATTCHD_IF = 8
+IDX_AT_DEDUP_IFS = 9
 
 # Transport.link_table entry indices
 IDX_LT_TIMESTAMP = 0
@@ -4898,6 +5170,7 @@ IDX_LT_HOPS      = 5
 IDX_LT_DSTHASH   = 6
 IDX_LT_VALIDATED = 7
 IDX_LT_PROOF_TMO = 8
+IDX_LT_TRXB      = 9
 
 # Transport.tunnels entry indices
 IDX_TT_TUNNEL_ID = 0

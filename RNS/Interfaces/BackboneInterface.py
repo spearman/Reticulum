@@ -52,6 +52,8 @@ class BackboneInterface(Interface):
     fast_flapping_lock  = threading.Lock()
     fast_flapping       = {}
 
+    CLIENT_LIMIT        = 500
+
     DP_IC_HIGH_WM_PCT   = 90
     DP_IC_MID_WM_PCT    = 68
     DP_IC_LOW_WM_PCT    = 10
@@ -135,6 +137,7 @@ class BackboneInterface(Interface):
         port           = int(c["port"]) if "port" in c else None
         bindip         = c["listen_ip"] if "listen_ip" in c else None
         bindport       = int(c["listen_port"]) if "listen_port" in c else None
+        client_limit   = int(c["client_limit"]) if "client_limit" in c else None
         prefer_ipv6    = c.as_bool("prefer_ipv6") if "prefer_ipv6" in c else False
         flap_block     = c.as_bool("block_fast_flapping") if "block_fast_flapping" in c else BackboneInterface.BLOCK_FAST_FLAPPING
         flap_threshold = c.as_float("fast_flapping_threshold") if "fast_flapping_threshold" in c else BackboneInterface.FAST_FLAP_THRESHOLD
@@ -152,6 +155,9 @@ class BackboneInterface(Interface):
         self.mode = RNS.Interfaces.Interface.Interface.MODE_FULL
         self.spawned_interfaces = []
         self.supports_discovery = True
+        self.tunnels_allowed = True
+        self.lossless_medium  = True
+        self.client_limit = client_limit or self.CLIENT_LIMIT
         self.block_fast_flapping = flap_block
         self.fast_flap_threshold = flap_threshold
         self.fast_flap_grace = flap_grace
@@ -284,7 +290,7 @@ class BackboneInterface(Interface):
             server_socket.bind(bind_address)
         else: raise TypeError(f"Invalid socket type {socket_type} for {interface}")
 
-        server_socket.listen(1)
+        server_socket.listen(16)
         server_socket.setblocking(0)
         BackboneInterface.listener_filenos[server_socket.fileno()] = (interface, server_socket)
         BackboneInterface.epoll.register(server_socket.fileno(), select.EPOLLIN)
@@ -687,6 +693,8 @@ class BackboneInterface(Interface):
     
     def incoming_connection(self, socket):
         try:
+            if len(self.spawned_interfaces) >= self.client_limit: return False
+
             remote_ip = socket.getpeername()[0]
             remote_port = str(socket.getpeername()[1])
             if self.blocked_ip_count > 0:
@@ -750,6 +758,7 @@ class BackboneInterface(Interface):
             spawned_interface.announce_rate_penalty = self.announce_rate_penalty
             spawned_interface.mode = self.mode
             spawned_interface.gravity = self.gravity
+            spawned_interface.hop_limiter = self.hop_limiter
             spawned_interface.recursive_prs = self.recursive_prs
             spawned_interface.announces_from_internal = self.announces_from_internal
             spawned_interface.announces_to_internal = self.announces_to_internal
@@ -877,6 +886,7 @@ class BackboneClientInterface(Interface):
         self.OUT              = False
         self.socket           = None
         self.parent_interface = None
+        self.tunnels_allowed  = True
         self.name             = name
         self.initiator        = False
         self.reconnecting     = False
@@ -884,6 +894,7 @@ class BackboneClientInterface(Interface):
         self.owner            = owner
         self.online           = False
         self.detached         = False
+        self.lossless_medium  = True
         self.prefer_ipv6      = prefer_ipv6
         self.i2p_tunneled     = i2p_tunneled
         self.mode             = RNS.Interfaces.Interface.Interface.MODE_FULL
@@ -913,25 +924,21 @@ class BackboneClientInterface(Interface):
             self.target_port = target_port
             self.initiator   = True
 
-            if connect_timeout != None:
-                self.connect_timeout = connect_timeout
-            else:
-                self.connect_timeout = BackboneClientInterface.INITIAL_CONNECT_TIMEOUT
-            
-            if BackboneClientInterface.SYNCHRONOUS_START:
-                self.initial_connect()
-            else:
-                thread = threading.Thread(target=self.initial_connect)
-                thread.daemon = True
-                thread.start()
-            
+            if connect_timeout != None: self.connect_timeout = connect_timeout
+            else:                       self.connect_timeout = BackboneClientInterface.INITIAL_CONNECT_TIMEOUT
+
+    def final_init(self):
+        if BackboneClientInterface.SYNCHRONOUS_START: self.initial_connect()
+        else:
+            thread = threading.Thread(target=self.initial_connect)
+            thread.daemon = True
+            thread.start()
+
     def initial_connect(self):
         if not self.connect(initial=True):
             thread = threading.Thread(target=self.reconnect)
             thread.daemon = True
             thread.start()
-        else:
-            self.wants_tunnel = True
 
     def set_timeouts_linux(self):
         self.socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_USER_TIMEOUT, int(BackboneClientInterface.TCP_USER_TIMEOUT * 1000))
@@ -959,6 +966,17 @@ class BackboneClientInterface(Interface):
 
                     self.socket = None
 
+    def early_synthesis(self, packet):
+        if not self.detached:
+            if not packet.packed: packet.pack()
+            if self.ifac_identity: raw = RNS.Transport.handle_outgoing_ifac(self, packet.raw);
+            else:                  raw = packet.raw
+            frame = HDLC.frame(raw)
+            if not self.transmit_buffer.append(frame, self.tx_hwm):
+                raise IOError("Transmit buffer overflow at early tunnel synthesis")
+
+            BackboneInterface.tx_ready(self)
+
     def connect(self, initial=False):
         try:
             if initial:
@@ -982,7 +1000,11 @@ class BackboneClientInterface(Interface):
             # TODO: Check missing setblocking(0)
             self.socket.settimeout(None)
 
+            self.wants_tunnel = True
+            self.remote_transport = None
+            self.synthesis_received = False
             BackboneInterface.add_client_socket(self.socket, self)
+            RNS.Transport.synthesize_tunnel(self)
             self.online  = True
 
             if initial:
@@ -1007,6 +1029,7 @@ class BackboneClientInterface(Interface):
     def reconnect(self):
         if self.initiator:
             if not self.reconnecting:
+                BackboneInterface._dp_ec_reset(self)
                 self.reconnecting = True
                 attempts = 0
                 while not self.online and not self.detached:
@@ -1028,7 +1051,6 @@ class BackboneClientInterface(Interface):
                     RNS.log("Reconnected socket for "+str(self)+".", RNS.LOG_INFO)
 
                 self.reconnecting = False
-                RNS.Transport.synthesize_tunnel(self)
 
         else:
             RNS.log("Attempt to reconnect on a non-initiator TCP interface. This should not happen.", RNS.LOG_ERROR)
@@ -1036,10 +1058,6 @@ class BackboneClientInterface(Interface):
 
     def process_incoming(self, data):
         if self.online and not self.detached:
-            self.rxb += len(data)
-            if hasattr(self, "parent_interface") and self.parent_interface != None:
-                self.parent_interface.rxb += len(data)
-
             self.dp_ingress_packets += 1
             self.owner.inbound(data, self)
 

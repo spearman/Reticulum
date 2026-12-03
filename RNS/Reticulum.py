@@ -53,6 +53,7 @@ import configparser
 import multiprocessing.connection
 import importlib.util
 import threading
+import weakref
 import signal
 import atexit
 import struct
@@ -175,18 +176,35 @@ class Reticulum:
     gracious_persist_lock = Lock()
 
     __instance       = None
+    __pid            = os.getpid()
 
     __interface_detach_ran = False
     __exit_handler_ran = False
+    RPC_EXIT_TIMEOUT = 0.5
     @staticmethod
     def exit_handler():
         # This exit handler is called whenever Reticulum is asked to
         # shut down, and will in turn call exit handlers in other
         # classes, saving necessary information to disk and carrying
         # out cleanup operations.
+        if not os.getpid() == Reticulum.__pid:
+            Reticulum.__exit_handler_ran = True
+
         if not Reticulum.__exit_handler_ran:
             Reticulum.__exit_handler_ran = True
-            Reticulum.__instance.unwants_all_destination_types()
+
+            for conn in list(Reticulum.__open_rpc_conns):
+                try: conn.close()
+                except Exception: pass
+
+            try:
+                if Reticulum.__instance.is_connected_to_shared_instance:
+                    deregister_job = threading.Thread(target=Reticulum.__instance.unwants_all_destination_types, daemon=True)
+                    deregister_job.start()
+                    deregister_job.join(timeout=Reticulum.RPC_EXIT_TIMEOUT)
+                    if deregister_job.is_alive(): RNS.log("Shared instance RPC timed out during exit", RNS.LOG_DEBUG)
+            except Exception as e: RNS.log(f"Could not deregister destination types at exit: {e}", RNS.LOG_DEBUG)
+
             if not Reticulum.__interface_detach_ran: RNS.Transport.detach_interfaces()
             RNS.Transport.exit_handler()
             RNS.Identity.exit_handler()
@@ -196,13 +214,13 @@ class Reticulum:
 
     @staticmethod
     def sigint_handler(signal, frame):
-        RNS.Transport.detach_interfaces()
+        if os.getpid() == Reticulum.__pid: RNS.Transport.detach_interfaces()
         Reticulum.__interface_detach_ran = True
         RNS.exit()
 
     @staticmethod
     def sigterm_handler(signal, frame):
-        RNS.Transport.detach_interfaces()
+        if os.getpid() == Reticulum.__pid: RNS.Transport.detach_interfaces()
         Reticulum.__interface_detach_ran = True
         RNS.exit()
 
@@ -212,6 +230,13 @@ class Reticulum:
         Returns the currently running Reticulum instance.
         """
         return Reticulum.__instance
+
+    @staticmethod
+    def get_instance_pid():
+        """
+        Returns the main process ID of the currently running Reticulum instance.
+        """
+        return Reticulum.__pid
 
     def __init__(self,configdir=None, loglevel=None, logdest=None, verbosity=None,
                  require_shared_instance=False, shared_instance_type=None,
@@ -266,6 +291,9 @@ class Reticulum:
         Reticulum.__discover_interfaces               = False
         Reticulum.__autoconnect_discovered_interfaces = False
         Reticulum.__autoconnect_unverified            = False
+        Reticulum.__autoconnect_warn                  = 6
+        Reticulum.__autoconnect_cap                   = 12
+        Reticulum.__autoconnect_caps_disabled         = False
         Reticulum.__autoconnect_interface_mode        = None
         Reticulum.__autoconnect_interface_gravity     = None
         Reticulum.__autoconnect_announces_to_internal = None
@@ -361,10 +389,6 @@ class Reticulum:
             RNS.Transport.STAMPS_ENFORCED    = True
             RNS.Transport.LR_STAMPS_ENFORCED = True
 
-        RNS.Identity.load_known_destinations()
-        if not self.is_connected_to_shared_instance: RNS.Identity._clean_ratchets()
-        RNS.Transport.start(self)
-
         if self.use_af_unix:
             self.rpc_addr = f"\0rns/{self.local_socket_path}/rpc"
             self.rpc_type = "AF_UNIX"
@@ -375,8 +399,12 @@ class Reticulum:
         if self.rpc_key == None:
             self.rpc_key  = RNS.Identity.full_hash(RNS.Transport.internal_identity().get_private_key())
         
+        RNS.Identity.load_known_destinations()
+        if not self.is_connected_to_shared_instance: RNS.Identity._clean_ratchets()
+        RNS.Transport.start(self)
+
         if self.is_shared_instance:
-            self.rpc_listener = multiprocessing.connection.Listener(self.rpc_addr, family=self.rpc_type, authkey=self.rpc_key)
+            self.rpc_listener = multiprocessing.connection.Listener(self.rpc_addr, family=self.rpc_type, backlog=128, authkey=self.rpc_key)
             thread = threading.Thread(target=self.rpc_loop)
             thread.daemon = True
             thread.start()
@@ -550,6 +578,14 @@ class Reticulum:
                     v = self.config["stamps"].as_float(option)
                     RNS.Transport.PR_STAMP_TIMEOUT = max(0.020, v)
 
+                if option == "max_workers":
+                    v = self.config["stamps"].as_int(option)
+                    RNS.Stamps.MAX_WORKERS = max(1, v)
+
+                if option == "worker_niceness":
+                    v = self.config["stamps"].as_int(option)
+                    RNS.Stamps.NICENESS = min(20, max(0, v))
+
         if "reticulum" in self.config:
             for option in self.config["reticulum"]:
                 value = self.config["reticulum"][option]
@@ -704,9 +740,32 @@ class Reticulum:
                         except Exception as e: raise ValueError(f"Invalid identity hash for interface discovery source: {hexhash}")
                         if not source_identity_hash in Reticulum.__interface_sources: Reticulum.__interface_sources.append(source_identity_hash)
 
+                if option == "autoconnect_discovered_interfaces_disable_caps":
+                    v = self.config["reticulum"].as_bool(option)
+                    if v: Reticulum.__autoconnect_caps_disabled = True
+
                 if option == "autoconnect_discovered_interfaces":
                     v = self.config["reticulum"].as_int(option)
                     if v > 0: Reticulum.__autoconnect_discovered_interfaces = v
+                    if not Reticulum.__autoconnect_caps_disabled:
+                        if Reticulum.__autoconnect_discovered_interfaces > Reticulum.__autoconnect_cap:
+                            Reticulum.__autoconnect_discovered_interfaces = Reticulum.__autoconnect_cap
+                            RNS.log(f"", RNS.LOG_WARNING)
+                            RNS.log(f"Auto-connect interface target was capped to {Reticulum.__autoconnect_discovered_interfaces}", RNS.LOG_WARNING)
+                            RNS.log(f"Using large numbers of auto-connected interfaces will not lead to better", RNS.LOG_WARNING)
+                            RNS.log(f"connectivity or redundancy. If you really know what you're doing, and are", RNS.LOG_WARNING)
+                            RNS.log(f"certain that you need this, you will also know how to get around this check.", RNS.LOG_WARNING)
+                        if Reticulum.__autoconnect_discovered_interfaces > Reticulum.__autoconnect_warn:
+                            RNS.log(f"", RNS.LOG_WARNING)
+                            RNS.log(f"You have configured more than {Reticulum.__autoconnect_warn} auto-connect interfaces.", RNS.LOG_WARNING)
+                            RNS.log(f"In almost all situations, this is excessive, and should be avoided.", RNS.LOG_WARNING)
+                            RNS.log(f"For a normal home or office node, 2-3 autoconnects will be sufficient.", RNS.LOG_WARNING)
+                            RNS.log(f"", RNS.LOG_WARNING)
+                            RNS.log(f"If you're running a fast, well-connected transport node that can actually", RNS.LOG_WARNING)
+                            RNS.log(f"provide additional capacity and transport to the network, you can consider", RNS.LOG_WARNING)
+                            RNS.log(f"raising this number to {Reticulum.__autoconnect_warn}-{Reticulum.__autoconnect_warn+3}. Only in the rarest of cases will going beyond", RNS.LOG_WARNING)
+                            RNS.log(f"this actually provide any benefit.", RNS.LOG_WARNING)
+                            RNS.log(f"", RNS.LOG_WARNING)
 
                 if option == "autoconnect_unverified_implementations":
                     v = self.config["reticulum"].as_bool(option)
@@ -825,11 +884,50 @@ class Reticulum:
         if self.local_socket_path == None and self.use_af_unix:
             self.local_socket_path = "default"
 
+        if os.path.isfile(Reticulum.configdir+"/blocked_ips"):
+            try:
+                with open(Reticulum.configdir+"/blocked_ips", "r") as f:
+                    expire = time.time()+(60*60*24*365.25*1000)
+                    blocked_ips = f.read().strip().splitlines()
+                    blocked_count = 0
+                    for line in blocked_ips:
+                        blocked_ip = line.strip()
+                        if blocked_ip.startswith("#"): continue
+                        if RNS.Discovery.is_ip_address(blocked_ip):
+                            BackboneInterface.BackboneInterface.fast_flapping[blocked_ip] = [expire, expire, 0xFFFF]
+                            blocked_count += 1
+                    RNS.log(f"Loaded {blocked_count} blocked IPs", RNS.LOG_VERBOSE)
+
+            except Exception as e: RNS.log(f"Error while loading blocked IP list: {e}", RNS.LOG_ERROR)
+
+        if os.path.isfile(Reticulum.configdir+"/known_destination_types"):
+            try:
+                with open(Reticulum.configdir+"/known_destination_types", "r") as f:
+                    dst_types = f.read().strip().splitlines()
+                    for line in dst_types:
+                        dst_type = line.strip()
+                        if dst_type.startswith("#"): continue
+                        RNS.Transport.destination_type_map[RNS.Destination.name_hash(dst_type)] = dst_type
+
+            except Exception as e: RNS.log(f"Error while loading known destination types list: {e}", RNS.LOG_ERROR)
+
+        if os.path.isfile(Reticulum.configdir+"/flagged_destination_types"):
+            try:
+                with open(Reticulum.configdir+"/flagged_destination_types", "r") as f:
+                    dst_types = f.read().strip().splitlines()
+                    for line in dst_types:
+                        dst_type = line.strip()
+                        if dst_type.startswith("#"): continue
+                        RNS.Transport.flagged_type_map[RNS.Destination.name_hash(dst_type)] = dst_type
+
+            except Exception as e: RNS.log(f"Error while loading flagged destination types list: {e}", RNS.LOG_ERROR)
+
         dql = RNS.Reticulum.default_data_queue_length() or RNS.Transport.INBOUND_DA_QUEUE_LENGTH
         BackboneInterface.BackboneInterface.DP_IC_HIGH_WM  = max(4, int((BackboneInterface.BackboneInterface.DP_IC_HIGH_WM_PCT/100.0) * dql))
         BackboneInterface.BackboneInterface.DP_IC_MID_WM   = max(2, int((BackboneInterface.BackboneInterface.DP_IC_MID_WM_PCT/100.0)  * dql))
         BackboneInterface.BackboneInterface.DP_IC_LOW_WM   = max(0, int((BackboneInterface.BackboneInterface.DP_IC_LOW_WM_PCT/100.0)  * dql))
 
+        RNS.Transport.ensure_identity()
         self.__start_local_interface()
 
         if self.is_shared_instance or self.is_standalone_instance:
@@ -875,16 +973,25 @@ class Reticulum:
         except Exception as e: RNS.log(f"Error while detaching interface \"{name}\": {e}", RNS.LOG_ERROR)
         return False
 
-    def _detach_interface(self, name, internal_forced=False):
+    def _detach_interface(self, name, internal_forced=False, interface_instance=None):
         if not internal_forced and not Reticulum.__interface_management_enabled: return False
         try:
-            interfaces = { iface.name: iface for iface in RNS.Transport.interfaces }
-            if not name in interfaces:
-                RNS.log(f"Attempt to detach non-existing interface \"{name}\"", RNS.LOG_WARNING)
+            if interface_instance: interface = interface_instance
+            else:
+                interfaces = { iface.name: iface for iface in RNS.Transport.interfaces }
+                interface  = interfaces.get(name, None)
+                if not interface:
+                    try: tunnel_id = bytes.fromhex(name)
+                    except: return None
+                    tunnel_ids       = { iface.tunnel_id:       iface for iface in RNS.Transport.interfaces if iface.tunnel_id }
+                    local_tunnel_ids = { iface.local_tunnel_id: iface for iface in RNS.Transport.interfaces if iface.local_tunnel_id }
+                    interface        = tunnel_ids.get(tunnel_id, None) or local_tunnel_ids.get(tunnel_id, None)
+
+            if not interface:
+                RNS.log(f"Attempt to detach non-existing interface \"{name or interface}\"", RNS.LOG_WARNING)
                 return None
 
             else:
-                interface = interfaces[name]
                 if isinstance(interface, I2PInterface.I2PInterface):           return False
                 if isinstance(interface, LocalInterface.LocalClientInterface): return False
                 if isinstance(interface, LocalInterface.LocalServerInterface): return False
@@ -897,8 +1004,12 @@ class Reticulum:
                         RNS.Transport.remove_interface(s)
 
                 interface.detach()
+                if interface.parent_interface and interface.parent_interface.spawned_interfaces:
+                    if interface in interface.parent_interface.spawned_interfaces:
+                        interface.teardown()
+
                 RNS.Transport.remove_interface(interface)
-                RNS.log(f"Interface \"{name}\" was detached", RNS.LOG_NOTICE)
+                RNS.log(f"Interface {interface} was detached", RNS.LOG_NOTICE)
                 return True
 
         except Exception as e: RNS.log(f"Error while detaching interface \"{name}\": {e}", RNS.LOG_ERROR); RNS.trace_exception(e)
@@ -959,6 +1070,11 @@ class Reticulum:
 
         gravity = self._default_gravity()
         if "gravity" in c: gravity = c.as_int("gravity")
+
+        hop_limiter = None
+        if "hop_limiter" in c:
+            v = c.as_int("hop_limiter")
+            hop_limiter = max(0, min(v, RNS.Transport.PATHFINDER_M))
 
         destination_cost = None
         if "destination_cost" in c:
@@ -1076,11 +1192,17 @@ class Reticulum:
         discovery_modulation = None
         if "discoverable" in c:
             discoverable = c.as_bool("discoverable")
+            if discoverable and not Reticulum.__static_transport_identity and not Reticulum.__transport_enabled:
+                RNS.log(f"", RNS.LOG_WARNING)
+                RNS.log(f"The interface \"{name}\" was configured discoverable, but this instance has transport disabled", RNS.LOG_WARNING)
+                RNS.log(f"and is using an ephemeral transport identity. To make interfaces discoverable for non-transport", RNS.LOG_WARNING)
+                RNS.log(f"instances, you will have explicitly enable using static transport identity in the config file,", RNS.LOG_WARNING)
+                RNS.log(f"by adding \"static_transport_identity = yes\" to the [reticulum] section.", RNS.LOG_WARNING)
+                RNS.log(f"", RNS.LOG_WARNING)
+                discoverable = False
+
             if discoverable:
                 Reticulum.__discovery_enabled = True
-                if not Reticulum.__static_transport_identity and not Reticulum.__transport_enabled:
-                    RNS.log(f"Discoverable interface was configured, enabling static transport identity on non-transport instance", RNS.LOG_WARNING)
-                    Reticulum.__static_transport_identity = True
 
                 if "announce_interval" in c:
                     discovery_announce_interval = c.as_int("announce_interval")*60
@@ -1120,11 +1242,12 @@ class Reticulum:
                     if "outgoing" in c and c.as_bool("outgoing") == False: interface.OUT = False
                     else:                                                  interface.OUT = True
 
-                    interface.mode = interface_mode
-                    interface.gravity = gravity
-                    interface.announce_cap = announce_cap
-                    interface.bootstrap_only = bootstrap_only
-                    if configured_bitrate: interface.bitrate = configured_bitrate
+                    interface.mode                            = interface_mode
+                    interface.gravity                         = gravity
+                    interface.hop_limiter                     = hop_limiter
+                    interface.announce_cap                    = announce_cap
+                    interface.bootstrap_only                  = bootstrap_only
+                    if configured_bitrate: interface.bitrate  = configured_bitrate
                     interface.optimise_mtu()
                     
                     if ifac_size != None: interface.ifac_size = ifac_size
@@ -1474,6 +1597,7 @@ class Reticulum:
 
                     if path == "interface_stats":          self.rpc_return(conn, self.get_interface_stats())
                     if path == "rate_table":               self.rpc_return(conn, self.get_rate_table())
+                    if path == "known_destinations":       self.rpc_return(conn, self.get_known_destinations())
                     if path == "next_hop_if_name":         self.rpc_return(conn, self.get_next_hop_if_name(call["destination_hash"]))
                     if path == "next_hop":                 self.rpc_return(conn, self.get_next_hop(call["destination_hash"]))
                     if path == "first_hop_timeout":        self.rpc_return(conn, self.get_first_hop_timeout(call["destination_hash"]))
@@ -1543,7 +1667,11 @@ class Reticulum:
             except Exception as e: RNS.log("An error ocurred while handling RPC call from local client: "+str(e), RNS.LOG_ERROR)
             finally: conn.close() if conn else None
 
-    def get_rpc_client(self): return multiprocessing.connection.Client(self.rpc_addr, family=self.rpc_type, authkey=self.rpc_key)
+    __open_rpc_conns = weakref.WeakSet()
+    def get_rpc_client(self):
+        conn = multiprocessing.connection.Client(self.rpc_addr, family=self.rpc_type, authkey=self.rpc_key)
+        Reticulum.__open_rpc_conns.add(conn)
+        return conn
 
     def _used_destination_data(self, destination_hash):
         if self.is_connected_to_shared_instance:
@@ -1703,6 +1831,16 @@ class Reticulum:
                     else:                                  ifstats["txs"] = 0
                 else:                                      ifstats["txs"] = 0
 
+                if hasattr(interface, "current_frx_speed"):
+                    if interface.current_frx_speed != None: ifstats["frxs"] = interface.current_frx_speed
+                    else:                                   ifstats["frxs"] = 0
+                else:                                       ifstats["frxs"] = 0
+
+                if hasattr(interface, "current_ftx_speed"):
+                    if interface.current_ftx_speed != None: ifstats["ftxs"] = interface.current_ftx_speed
+                    else:                                   ifstats["ftxs"] = 0
+                else:                                       ifstats["ftxs"] = 0
+
                 if hasattr(interface, "current_arx_speed"):
                     if interface.current_arx_speed != None: ifstats["arxs"] = interface.current_arx_speed
                     else:                                   ifstats["arxs"] = 0
@@ -1756,10 +1894,13 @@ class Reticulum:
                 ifstats["mtu"]                         = interface.HW_MTU
                 ifstats["rxb"]                         = interface.rxb
                 ifstats["txb"]                         = interface.txb
+                ifstats["frxb"]                        = interface.frxb
+                ifstats["ftxb"]                        = interface.ftxb
                 ifstats["arxb"]                        = interface.arxb
                 ifstats["atxb"]                        = interface.atxb
                 ifstats["arxc"]                        = interface.arxc
                 ifstats["atxc"]                        = interface.atxc
+                ifstats["afrxc"]                       = interface.afrxc
                 ifstats["prxb"]                        = interface.prxb
                 ifstats["ptxb"]                        = interface.ptxb
                 ifstats["prxc"]                        = interface.prxc
@@ -1789,6 +1930,21 @@ class Reticulum:
                 ifstats["protocol_violations"]         = interface.protocol_violations
                 ifstats["ifac_violations"]             = interface.ifac_violations
                 ifstats["packet_filter_hits"]          = interface.packet_filter_hits
+                ifstats["tunnel_id"]                   = interface.tunnel_id or interface.local_tunnel_id
+                ifstats["remote_transport_id"]         = interface.remote_transport.hash if interface.remote_transport else None
+
+                if interface.shared_medium:
+                    ifstats["rem_impl"]     = None
+                    ifstats["rem_vers"]     = None
+                    ifstats["rem_is_tn"]    = None
+                    ifstats["rem_dst_cost"] = None
+                    ifstats["rem_pr_cost"]  = None
+                else:
+                    ifstats["rem_impl"]     = interface.remote_impl
+                    ifstats["rem_vers"]     = interface.remote_vers
+                    ifstats["rem_is_tn"]    = interface.remote_is_tn
+                    ifstats["rem_dst_cost"] = interface.remote_dst_cost
+                    ifstats["rem_pr_cost"]  = interface.remote_pr_cost
 
                 interfaces.append(ifstats)
 
@@ -1806,6 +1962,14 @@ class Reticulum:
             stats["txb"]         = RNS.Transport.traffic_txb
             stats["rxs"]         = RNS.Transport.speed_rx
             stats["txs"]         = RNS.Transport.speed_tx
+            stats["lrxb"]        = RNS.Transport.link_rxb
+            stats["ltxb"]        = RNS.Transport.link_txb
+            stats["lrxs"]        = RNS.Transport.link_speed_rx
+            stats["ltxs"]        = RNS.Transport.link_speed_tx
+            stats["frxb"]        = RNS.Transport.filtered_rxb
+            stats["ftxb"]        = RNS.Transport.filtered_txb
+            stats["frxs"]        = RNS.Transport.filtered_speed_rx
+            stats["ftxs"]        = RNS.Transport.filtered_speed_tx
             stats["arxb"]        = RNS.Transport.announce_rxb
             stats["atxb"]        = RNS.Transport.announce_txb
             stats["arxs"]        = RNS.Transport.announce_speed_rx
@@ -1888,7 +2052,9 @@ class Reticulum:
                               "via": RNS.Transport.path_table[dst_hash][1], "hops": path_hops,
                               "expires": RNS.Transport.path_table[dst_hash][3], "value": dst_value,
                               "used": RNS.Transport.path_table[dst_hash][7], "lr_cost": lr_cost,
-                              "interface": str(RNS.Transport.path_table[dst_hash][5]) }
+                              "interface": str(RNS.Transport.path_table[dst_hash][5]),
+                              "interface_hash": RNS.Transport.path_table[dst_hash][5].get_hash(),
+                              "state": RNS.Transport.get_path_state(dst_hash) }
                     path_table.append(entry)
 
             return path_table
@@ -1912,6 +2078,25 @@ class Reticulum:
                     rate_table.append(entry)
 
             return rate_table
+
+    def get_known_destinations(self):
+        if self.is_connected_to_shared_instance:
+            try:
+                rpc_connection = self.get_rpc_client()
+                rpc_connection.send_bytes(mp.packb({"get": "known_destinations"}))
+                response = mp.unpackb(rpc_connection.recv_bytes())
+                return response
+            except Exception as e:
+                RNS.log(f"Shared instance RPC failed while getting known destinations: {e}", RNS.LOG_ERROR)
+                return {}
+
+        else:
+            known_destinations = {}
+            with RNS.Identity.known_destinations_lock:
+                for dst_hash in RNS.Identity.known_destinations:
+                    known_destinations[dst_hash] = RNS.Identity.known_destinations[dst_hash]
+
+            return known_destinations
 
     def drop_path(self, destination):
         if self.is_connected_to_shared_instance:

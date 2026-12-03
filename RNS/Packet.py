@@ -116,12 +116,13 @@ class Packet:
 
     __slots__  = "hops", "header", "header_type", "packet_type", "transport_type", "context", "context_flag", "destination"
     __slots__ += "transport_id", "data", "flags", "raw", "packed", "sent", "create_receipt", "receipt", "fromPacked", "MTU"
-    __slots__ += "sent_at", "packet_hash", "ratchet_id", "attached_interface", "receiving_interface", "rssi", "snr", "q"
-    __slots__ += "ciphertext", "plaintext", "destination_hash", "destination_type", "link", "map_hash", "is_outbound_pr"
-    __slots__ += "traffic_class", "announce_signature_validated"
+    __slots__ += "sent_at", "packet_hash", "ratchet_id", "receiving_interface", "attached_interface", "blocked_interfaces"
+    __slots__ += "rssi", "snr", "q", "ciphertext", "plaintext", "destination_hash", "destination_type", "link", "map_hash"
+    __slots__ += "is_outbound_pr", "traffic_class", "announce_signature_validated"
 
-    def __init__(self, destination, data, packet_type = DATA, context = NONE, transport_type = RNS.Transport.BROADCAST,
-                 header_type = HEADER_1, transport_id = None, attached_interface = None, create_receipt = True, context_flag=FLAG_UNSET):
+    def __init__(self, destination, data, packet_type=DATA, context=NONE, transport_type=RNS.Transport.BROADCAST,
+                 header_type=HEADER_1, transport_id=None, attached_interface=None, blocked_interfaces=None,
+                 create_receipt=True, context_flag=FLAG_UNSET):
 
         if destination != None:
             if transport_type == None:
@@ -163,6 +164,7 @@ class Packet:
         self.traffic_class = None
         self.announce_signature_validated = None
         self.attached_interface = attached_interface
+        self.blocked_interfaces = blocked_interfaces
         self.receiving_interface = None
         self.is_outbound_pr = False
         self.rssi = None
@@ -235,8 +237,13 @@ class Packet:
         self.header += bytes([self.context])
         self.raw = self.header + self.ciphertext
 
+        if self.packet_type == Packet.ANNOUNCE and self.header_type == Packet.HEADER_1:
+            transport_id_length = RNS.Reticulum.TRUNCATED_HASHLENGTH//8
+            if len(self.raw)+transport_id_length > self.MTU:
+                raise IOError(f"Transport-inserted announce packet size of {len(self.raw)+transport_id_length} exceeds MTU of {self.MTU} bytes")
+
         if len(self.raw) > self.MTU:
-            raise IOError("Packet size of "+str(len(self.raw))+" exceeds MTU of "+str(self.MTU)+" bytes")
+            raise IOError(f"Packet size of {len(self.raw)} exceeds MTU of {self.MTU} bytes")
 
         self.packed = True
         self.update_hash()
@@ -279,7 +286,7 @@ class Packet:
             return True
 
         except Exception as e:
-            RNS.log(f"Received malformed packet, dropping it. The contained exception was: {e}", RNS.LOG_DEBUG) if RNS.sl(RNS.LOG_DEBUG) else None
+            RNS.log(f"Dropping malformed packet. The contained exception was: {e}", RNS.LOG_EXTREME) if RNS.sl(RNS.LOG_EXTREME) else None
             return False
 
     def send(self):
@@ -302,6 +309,7 @@ class Packet:
                     self.destination.last_outbound = time.time()
                     self.destination.tx += 1
                     self.destination.txbytes += len(self.ciphertext)
+                    RNS.Transport.link_txb += len(self.raw)
 
             if RNS.Transport.outbound(self): return self.receipt
             else:
